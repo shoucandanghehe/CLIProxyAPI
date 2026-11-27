@@ -105,11 +105,9 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		state.sessionAffinitySubagents = *cfg.Routing.SessionAffinitySubagents
 	}
 	if state.sessionAffinity {
-		switch strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn)) {
-		case coreauth.SessionAffinityRebindOnQuota:
-			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnQuota
-		case coreauth.SessionAffinityRebindOnNever:
-			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnNever
+		switch mode := strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn)); mode {
+		case coreauth.SessionAffinityRebindOnQuota, coreauth.SessionAffinityRebindOnQuotaOnly, coreauth.SessionAffinityRebindOnNever:
+			state.sessionAffinityRebindOn = mode
 		}
 		state.sessionAffinityRebindOnModels = coreauth.NormalizeSessionAffinityRebindOnModels(cfg.Routing.SessionAffinityRebindOnModels)
 	}

@@ -1585,8 +1585,25 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 
 	const quota429Frame = `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":3600}}`
 
-	for _, buffering := range []bool{false, true} {
-		t.Run(fmt.Sprintf("buffering=%t", buffering), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rebindOn    string
+		frame       string
+		buffering   bool
+		incremental bool
+		neverRebind bool
+		wantSwitch  bool
+	}{
+		{name: "unbuffered", frame: quota429Frame, wantSwitch: true},
+		{name: "buffered", frame: quota429Frame, buffering: true, wantSwitch: true},
+		{name: "quota only full create", rebindOn: coreauth.SessionAffinityRebindOnQuotaOnly, frame: quota429Frame, wantSwitch: true},
+		{name: "quota only incremental", rebindOn: coreauth.SessionAffinityRebindOnQuotaOnly, frame: quota429Frame, incremental: true, wantSwitch: true},
+		{name: "quota only with per-model never", rebindOn: coreauth.SessionAffinityRebindOnQuotaOnly, frame: quota429Frame, neverRebind: true},
+		{name: "quota only temporary", rebindOn: coreauth.SessionAffinityRebindOnQuotaOnly,
+			frame: `{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"},"headers":{"Retry-After":"3600"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffering := tc.buffering
 			var authACreates, authBCreates atomic.Int32
 			var authA429Next atomic.Bool
 
@@ -1620,7 +1637,7 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 								_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-a-buffered","status":"in_progress","output":[]}}`))
 								_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.in_progress","response":{"id":"resp-a-buffered","status":"in_progress","output":[]}}`))
 							}
-							_ = c.WriteMessage(websocket.TextMessage, []byte(quota429Frame))
+							_ = c.WriteMessage(websocket.TextMessage, []byte(tc.frame))
 							continue
 						}
 						respID := fmt.Sprintf("resp-a-%d", turn)
@@ -1644,12 +1661,19 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 					StreamBootstrapBuffering: buffering,
 				},
 			}
-			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			affinity := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+				Fallback: &coreauth.FillFirstSelector{}, RebindOn: tc.rebindOn,
+			})
+			t.Cleanup(affinity.Stop)
+			manager := coreauth.NewManager(nil, affinity, nil)
 			manager.SetConfig(cfg)
 			manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
 			manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
 
 			modelName := "codex-same-session-create-429-" + strings.ReplaceAll(t.Name(), "/", "-")
+			if tc.neverRebind {
+				affinity.SetRebindOnModels([]string{modelName})
+			}
 			authAID := "auth-a-" + modelName
 			authBID := "auth-b-" + modelName
 			for _, spec := range []struct {
@@ -1686,7 +1710,8 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 			t.Cleanup(downstream.Close)
 			wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
 
-			conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, nil)
+			sessionHeaders := http.Header{"Session-Id": {modelName}}
+			conn, resp, errDial := websocket.DefaultDialer.Dial(wsURL, sessionHeaders)
 			if resp != nil && resp.Body != nil {
 				defer func() { _ = resp.Body.Close() }()
 			}
@@ -1714,13 +1739,48 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 				}
 			}
 
-			// Turn 2: on the same downstream websocket, auth-a is now quota-exhausted and returns
-			// a pre-content 429 usage_limit_reached. Another full response.create must fail over
-			// to auth-b without closing the downstream websocket or leaking frames from auth-a.
+			// The second turn fails on auth-a while it still owns the websocket session.
 			authA429Next.Store(true)
 			req2 := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-2","role":"user","content":"turn-2"}]}`, modelName)
+			if tc.incremental {
+				req2 = fmt.Sprintf(`{"type":"response.create","model":%q,"previous_response_id":"resp-a-1","input":[{"type":"message","id":"msg-2","role":"user","content":"turn-2"}]}`, modelName)
+			}
 			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(req2)); errWrite != nil {
 				t.Fatalf("write turn 2: %v", errWrite)
+			}
+			if tc.incremental || !tc.wantSwitch {
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, frame, errRead := conn.ReadMessage()
+				var closeErr *websocket.CloseError
+				if tc.incremental {
+					if !errors.As(errRead, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
+						t.Fatalf("incremental quota failure = %s, %v; want close 1012", frame, errRead)
+					}
+				} else if ojson.GetBytesNoCopy(frame, "status").Int() != 429 {
+					t.Fatalf("bound credential failure = %s, %v; want upstream 429", frame, errRead)
+				}
+				if authACreates.Load() != 2 || authBCreates.Load() != 0 {
+					t.Fatalf("before reconnect, attempted A=%d B=%d; want A=2 B=0", authACreates.Load(), authBCreates.Load())
+				}
+				_ = conn.Close()
+				var errReconnect error
+				conn, _, errReconnect = websocket.DefaultDialer.Dial(wsURL, sessionHeaders)
+				if errReconnect != nil {
+					t.Fatal(errReconnect)
+				}
+				defer func() { _ = conn.Close() }()
+				fullReplay := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"turn-1"},{"type":"message","id":"msg-2","role":"user","content":"turn-2"}]}`, modelName)
+				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(fullReplay)); errWrite != nil {
+					t.Fatal(errWrite)
+				}
+				if !tc.wantSwitch {
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					_, frame, errRead = conn.ReadMessage()
+					if errRead != nil || ojson.GetBytesNoCopy(frame, "type").String() != "error" || authBCreates.Load() != 0 {
+						t.Fatalf("bound credential failure after reconnect = %s, %v; backup attempts=%d", frame, errRead, authBCreates.Load())
+					}
+					return
+				}
 			}
 			var turn2Completed []byte
 			for {

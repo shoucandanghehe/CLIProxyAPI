@@ -1916,17 +1916,16 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	}
 	var preferredAuthID string
 	affinity, _ := m.Selector().(*SessionAffinitySelector)
+	var boundAuthID string
 	if affinity != nil {
-		if affinity.rebindNeverForModel(selectionModel) {
-			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
-				if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
+		if id, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present {
+			if affinity.rebindNeverForModel(selectionModel) || affinity.quotaOnlyFailover {
+				if id == "" || (pinnedAuthID != "" && pinnedAuthID != id) {
 					return nil, nil
 				}
-				pinnedAuthID = boundAuthID
-			}
-		} else if pinnedAuthID == "" {
-			if boundAuthID, present := affinity.peekRequestBinding([]string{"antigravity"}, selectionModel, opts); present && boundAuthID != "" {
-				preferredAuthID = boundAuthID
+				boundAuthID = id
+			} else if pinnedAuthID == "" {
+				preferredAuthID = id
 			}
 		}
 	}
@@ -1935,6 +1934,12 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 	if currentAffinity, _ := m.selector.(*SessionAffinitySelector); currentAffinity != affinity {
 		m.mu.RUnlock()
 		return nil, nil
+	}
+	if boundAuthID != "" {
+		bound := m.auths[boundAuthID]
+		if affinity.rebindNeverForModel(selectionModel) || bound == nil || !hasConfirmedQuotaCooldown(bound, m.selectionModelForAuth(bound, selectionModel), now) {
+			pinnedAuthID = boundAuthID
+		}
 	}
 	for _, auth := range m.auths {
 		if hasActiveAntigravityCredentialLockout(auth, now) {

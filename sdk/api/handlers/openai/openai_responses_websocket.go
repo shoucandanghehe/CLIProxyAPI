@@ -942,6 +942,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		)
 		pluginExecutorID := handlers.PreparedStreamPluginExecutor(executionParent)
 		isPluginExecutorRoute := pluginExecutorID != ""
+		resolvedModelName := h.responsesWebsocketResolvedModelName(requestModelName)
+		providerSet, requestModelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
+		preserveUnavailablePin := func(state responsesWebsocketPinnedAuthState) bool {
+			return state.authID != "" && strings.EqualFold(state.modelKey, requestModelKey) &&
+				!h.AuthManager.AllowsPinnedSessionFailover(state.authID, resolvedModelName)
+		}
 		if pinnedAuthID != "" {
 			pinnedAuth, homeRuntime, ok := sessionAuthByIDWithSource(pinnedAuthID)
 			providerKey := ""
@@ -950,16 +956,25 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			state, hasState := pinnedAuthByProvider[providerKey]
 			if !ok || !hasState || state.authID != pinnedAuthID || !h.responsesWebsocketPinnedAuthMatchesModel(pinnedAuth, requestModelName, state.modelKey, homeRuntime) {
-				pinnedAuthID = ""
+				// A temporarily unavailable pin still owns this model in quota-only mode.
+				retained := false
+				for _, saved := range pinnedAuthByProvider {
+					if saved.authID == pinnedAuthID && preserveUnavailablePin(saved) {
+						retained = true
+						break
+					}
+				}
+				if !retained {
+					pinnedAuthID = ""
+				}
 			}
 		}
 		if pinnedAuthID == "" {
-			providerSet, _ := responsesWebsocketProviderSetForModel(h.responsesWebsocketResolvedModelName(requestModelName))
 			if len(providerSet) == 1 {
 				for providerKey := range providerSet {
 					state, ok := pinnedAuthByProvider[providerKey]
 					candidateAuth, homeRuntime, okAuth := sessionAuthByIDWithSource(state.authID)
-					if ok && okAuth && h.responsesWebsocketPinnedAuthMatchesModel(candidateAuth, requestModelName, state.modelKey, homeRuntime) {
+					if ok && ((okAuth && h.responsesWebsocketPinnedAuthMatchesModel(candidateAuth, requestModelName, state.modelKey, homeRuntime)) || preserveUnavailablePin(state)) {
 						pinnedAuthID = state.authID
 					} else {
 						delete(pinnedAuthByProvider, providerKey)
@@ -1358,6 +1373,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
 					return false
 				}
+				if !h.AuthManager.AllowsPinnedSessionFailover(lastAttemptedAuthID, modelName) {
+					return false
+				}
 				isOverload := isResponsesWebsocketOverloadError(errMsg)
 				if !shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) &&
 					!isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) &&
@@ -1476,7 +1494,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					nextLastRequest = requestJSON
 					continue
 				}
-				if pinnedAuthAttempted && shouldReleaseResponsesWebsocketPinnedAuth(forwardErrMsg) {
+				if pinnedAuthAttempted && shouldReleaseResponsesWebsocketPinnedAuth(forwardErrMsg) &&
+					h.AuthManager.AllowsPinnedSessionFailover(pinnedAuthID, modelName) {
 					forgetPinnedAuth()
 				}
 				if replayedPinnedAuthFailure {

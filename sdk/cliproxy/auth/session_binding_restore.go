@@ -162,7 +162,7 @@ func sessionBindingRestorerFromContext(ctx context.Context) PluginSessionBinding
 
 type sessionBindingRestoreLiveEvaluator struct {
 	isSelectorCurrent func() bool
-	refreshCandidates func(now time.Time) (freshAvailable []*Auth, freshAvailability []*Auth, freshTransient map[string]struct{}, err error)
+	refreshCandidates func(now time.Time) (freshAvailable []*Auth, freshAvailability []*Auth, freshTransient map[string]sessionAffinityAuthState, err error)
 }
 
 type sessionBindingRestoreLiveEvaluatorKey struct{}

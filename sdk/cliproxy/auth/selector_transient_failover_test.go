@@ -194,7 +194,7 @@ func TestSessionAffinityLCPPrevalidatedTransientFailoverPreservesSharedMirror(t 
 	}
 
 	// Turn 2: Manager filters out transiently unavailable ag-a, passing only [ag-b] and marking ag-a transient in ctx.
-	outageCtx := withSessionAffinityTransientAuthIDs(prevalidatedCtx, map[string]struct{}{bound.ID: {}})
+	outageCtx := withSessionAffinityAuthStates(prevalidatedCtx, map[string]sessionAffinityAuthState{bound.ID: {transient: true}})
 	got2, xa2, sid2 := pick(outageCtx, "model-1", []*Auth{other})
 	if got2 != other.ID || !xa2 {
 		t.Fatalf("transient outage Pick() = (%q, cross-account=%v), want flagged failover to %q", got2, xa2, other.ID)

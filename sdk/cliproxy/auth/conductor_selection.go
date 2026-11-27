@@ -1256,29 +1256,33 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
 
-func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Context, selector Selector, affinityCandidates []*Auth, routeModel string, opts cliproxyexecutor.Options, now time.Time) map[string]struct{} {
+func (m *Manager) sessionAffinityAuthStates(ctx context.Context, selector Selector, affinityCandidates []*Auth, routeModel string, opts cliproxyexecutor.Options, now time.Time) map[string]sessionAffinityAuthState {
 	affinity, ok := selector.(*SessionAffinitySelector)
-	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindNeverForModel(routeModel)) || len(affinityCandidates) == 0 {
+	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindNeverForModel(routeModel) && !affinity.quotaOnlyFailover) || len(affinityCandidates) == 0 {
 		return nil
 	}
 	if _, weighted := affinity.fallback.(*WeightedRoundRobinSelector); weighted {
 		affinityCandidates = positiveWeightAuths(affinityCandidates)
 	}
 	cfg := m.runtimeConfigSnapshot()
-	var authIDs map[string]struct{}
+	var states map[string]sessionAffinityAuthState
 	for _, candidate := range affinityCandidates {
 		if candidate == nil || candidate.ID == "" {
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
-		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
-			if authIDs == nil {
-				authIDs = make(map[string]struct{}, len(affinityCandidates))
+		state := sessionAffinityAuthState{
+			transient:      !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers),
+			quotaExhausted: affinity.quotaOnlyFailover && hasConfirmedQuotaCooldown(candidate, checkModel, now),
+		}
+		if state.transient || state.quotaExhausted {
+			if states == nil {
+				states = make(map[string]sessionAffinityAuthState, len(affinityCandidates))
 			}
-			authIDs[candidate.ID] = struct{}{}
+			states[candidate.ID] = state
 		}
 	}
-	return authIDs
+	return states
 }
 
 func restoreModelCooldownErrorModel(err error, requestedModel string) error {
@@ -2204,6 +2208,18 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 			}
 			pinnedAuthID = boundAuthID
 		}
+	} else if ok && affinity != nil && affinity.quotaOnlyFailover {
+		if boundAuthID, present := affinity.peekRequestBinding(providers, model, opts); present {
+			if boundAuthID == "" {
+				return 0, false
+			}
+			if !m.AllowsPinnedSessionFailover(boundAuthID, model) {
+				if pinnedAuthID != "" && pinnedAuthID != boundAuthID {
+					return 0, false
+				}
+				pinnedAuthID = boundAuthID
+			}
+		}
 	}
 	if !isRequestRetryRoundError(err) || !m.retryAllowedForRequest(ctx, attempt, providers, model, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 		return 0, false
@@ -2755,7 +2771,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	registryRef := registry.GetGlobalRegistry()
 	targetKey := canonicalSchedulingProvider(provider)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
-	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
+	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model) || affinitySelector.quotaOnlyFailover)
 	_, weighted := selector.(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
 		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
@@ -2799,7 +2815,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		candidates = append(candidates, candidate)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider})
-	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
+	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || affinitySelector.quotaOnlyFailover || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
 		return nil, nil, eligibility.noCandidateError(tried, skippedImageGenDisabled)
@@ -2873,9 +2889,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
 		}
-		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
+		affinityStates := m.sessionAffinityAuthStates(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = withSessionAffinityAuthStates(selectorCtx, affinityStates)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
 		}
@@ -2885,7 +2901,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 				isSelectorCurrent: func() bool {
 					return m.selectorGeneration.Load() == selectorGen
 				},
-				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]sessionAffinityAuthState, error) {
 					m.mu.RLock()
 					liveCandidates := make([]*Auth, 0, len(m.auths))
 					liveAffinity := make([]*Auth, 0, len(m.auths))
@@ -2908,12 +2924,12 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 					affinityCopy := cloneAuthSlice(liveAffinity)
 					if len(liveCandidates) == 0 {
 						m.mu.RUnlock()
-						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						freshTransient := m.sessionAffinityAuthStates(ctx, selector, affinityCopy, model, opts, checkNow)
 						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
 					}
 					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, provider, model, checkNow, schedulerAcross, opts.Headers)
 					m.mu.RUnlock()
-					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					freshTransient := m.sessionAffinityAuthStates(ctx, selector, affinityCopy, model, opts, checkNow)
 					if errFresh != nil {
 						return nil, affinityCopy, freshTransient, errFresh
 					}
@@ -3202,6 +3218,25 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	return authCopy, executor, nil
 }
 
+// AllowsPinnedSessionFailover applies the local quota-only policy to a
+// connection-pinned credential before the caller releases the pin.
+func (m *Manager) AllowsPinnedSessionFailover(authID, routeModel string) bool {
+	if m == nil || m.HomeEnabled() {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	affinity, ok := m.selector.(*SessionAffinitySelector)
+	if !ok || affinity == nil || !affinity.quotaOnlyFailover {
+		return true
+	}
+	if affinity.rebindNeverForModel(routeModel) {
+		return false
+	}
+	auth := m.auths[authID]
+	return auth != nil && hasConfirmedQuotaCooldown(auth, m.selectionModelForAuth(auth, routeModel), time.Now())
+}
+
 // HasAlternativeTargetForModel reports whether at least one eligible credential
 // other than excludedAuthID can serve model across providers.
 func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excludedAuthID string) bool {
@@ -3316,7 +3351,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	registryRef := registry.GetGlobalRegistry()
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
-	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
+	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model) || affinitySelector.quotaOnlyFailover)
 	_, weighted := selector.(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
 		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
@@ -3370,7 +3405,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		candidates = append(candidates, candidate)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers)
-	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
+	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || affinitySelector.quotaOnlyFailover || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
 		return nil, nil, "", eligibility.noCandidateError(tried, skippedImageGenDisabled)
@@ -3444,9 +3479,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
 			m.mu.RUnlock()
 		}
-		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
+		affinityStates := m.sessionAffinityAuthStates(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = withSessionAffinityAuthStates(selectorCtx, affinityStates)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
 		}
@@ -3456,7 +3491,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				isSelectorCurrent: func() bool {
 					return m.selectorGeneration.Load() == selectorGen
 				},
-				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]sessionAffinityAuthState, error) {
 					m.mu.RLock()
 					liveCandidates := make([]*Auth, 0, len(m.auths))
 					liveAffinity := make([]*Auth, 0, len(m.auths))
@@ -3486,12 +3521,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 					affinityCopy := cloneAuthSlice(liveAffinity)
 					if len(liveCandidates) == 0 {
 						m.mu.RUnlock()
-						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						freshTransient := m.sessionAffinityAuthStates(ctx, selector, affinityCopy, model, opts, checkNow)
 						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
 					}
 					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, "mixed", model, checkNow, schedulerAcross, opts.Headers)
 					m.mu.RUnlock()
-					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					freshTransient := m.sessionAffinityAuthStates(ctx, selector, affinityCopy, model, opts, checkNow)
 					if errFresh != nil {
 						return nil, affinityCopy, freshTransient, errFresh
 					}

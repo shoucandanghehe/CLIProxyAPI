@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -1226,6 +1227,115 @@ func TestManagerExecuteAndStreamRebindOnNeverEndToEnd(t *testing.T) {
 	}
 	if calls[authAID] != 1 || calls[authBID] != 0 {
 		t.Fatalf("calls after cooled 502 ExecuteStream = (A=%d, B=%d), want (1, 0)", calls[authAID], calls[authBID])
+	}
+}
+
+func TestManagerQuotaOnlyAffinitySwitchesOnConfirmedExhaustion(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			ctx := t.Context()
+			model := fmt.Sprintf("quota-only-model-%t", stream)
+			a, b := model+"-a", model+"-b"
+			affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &WeightedRoundRobinSelector{}, RebindOn: SessionAffinityRebindOnQuotaOnly,
+			})
+			t.Cleanup(affinity.Stop)
+			manager := NewManager(nil, affinity, nil)
+			manager.SetRetryConfig(2, 0, 0)
+			var failure error
+			var calls []string
+			run := func(auth *Auth) ([]byte, error) {
+				calls = append(calls, auth.ID)
+				if auth.ID == a && failure != nil {
+					return nil, failure
+				}
+				return []byte(auth.ID), nil
+			}
+			manager.RegisterExecutor(scriptedFailoverExecutor{
+				provider: "codex",
+				execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					payload, errRun := run(auth)
+					return cliproxyexecutor.Response{Payload: payload}, errRun
+				},
+				stream: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					payload, errRun := run(auth)
+					if errRun != nil {
+						return nil, errRun
+					}
+					chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+					chunks <- cliproxyexecutor.StreamChunk{Payload: payload}
+					close(chunks)
+					return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+				},
+			})
+			for _, id := range []string{a, b} {
+				weight := "1"
+				if id == a {
+					weight = "3"
+				}
+				if _, errRegister := manager.Register(WithSkipPersist(ctx), &Auth{
+					ID: id, Provider: "codex", Status: StatusActive, Attributes: map[string]string{AttributeWeight: weight},
+				}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+			req := cliproxyexecutor.Request{Model: model}
+			execute := func(session string) (string, error) {
+				opts := cliproxyexecutor.Options{Headers: http.Header{"Session-Id": {session}}}
+				if !stream {
+					resp, errExec := manager.Execute(ctx, []string{"codex"}, req, opts)
+					return string(resp.Payload), errExec
+				}
+				resp, errExec := manager.ExecuteStream(ctx, []string{"codex"}, req, opts)
+				if errExec != nil {
+					return "", errExec
+				}
+				var payload []byte
+				for chunk := range resp.Chunks {
+					if chunk.Err != nil {
+						return "", chunk.Err
+					}
+					payload = append(payload, chunk.Payload...)
+				}
+				return string(payload), nil
+			}
+			expect := func(session, want string) {
+				t.Helper()
+				if got, errExec := execute(session); got != want || errExec != nil {
+					t.Fatalf("session %s = %q, %v; want %q", session, got, errExec, want)
+				}
+			}
+			for i, want := range []string{a, a, b, a} {
+				expect(fmt.Sprintf("session-%d", i), want)
+			}
+			const session = "session-0"
+			for _, errFailure := range []*Error{
+				{HTTPStatus: 429, Code: transientRateLimitErrorCode, Message: `{"error":{"code":"turn_rate_limit_exceeded"}}`},
+				{HTTPStatus: 429, Message: `{"error":{"code":"rate_limit_exceeded","message":"usage_limit_reached"}}`},
+				{HTTPStatus: 503, Message: "temporary upstream failure"},
+			} {
+				failure = errFailure
+				start := len(calls)
+				if _, errExec := execute(session); statusCodeFromError(errExec) != errFailure.HTTPStatus {
+					t.Fatalf("upstream failure %v became %v", errFailure, errExec)
+				}
+				if _, errExec := execute(session); errExec == nil {
+					t.Fatal("another account served the cooled session")
+				}
+				if got := calls[start:]; len(got) != 1 || got[0] != a {
+					t.Fatalf("temporary failure attempts = %v, want [%s]", got, a)
+				}
+				expireSessionAffinityPriorityModelCooldown(t, manager, a, model)
+				failure = nil
+				expect(session, a)
+			}
+			failure = &Error{HTTPStatus: 429, Message: `{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}`}
+			expect(session, b)
+			expireSessionAffinityPriorityModelCooldown(t, manager, a, model)
+			expect(session, b)
+		})
 	}
 }
 

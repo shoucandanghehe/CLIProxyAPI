@@ -705,51 +705,53 @@ func TestIssue8846_RecordRefreshFailure_TOSViolationInvalidatesSessionAffinity(t
 		})
 	}
 
-	t.Run("rebind_never_preserves_sticky_bindings", func(t *testing.T) {
-		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
-			Fallback: &WeightedRoundRobinSelector{},
-			TTL:      time.Hour,
-			RebindOn: SessionAffinityRebindOnNever,
+	for _, mode := range []string{SessionAffinityRebindOnNever, SessionAffinityRebindOnQuotaOnly} {
+		t.Run(mode+"_preserves_sticky_bindings", func(t *testing.T) {
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &WeightedRoundRobinSelector{},
+				TTL:      time.Hour,
+				RebindOn: mode,
+			})
+			defer selector.Stop()
+			manager := NewManager(nil, selector, nil)
+
+			const (
+				authID  = "issue8846-sticky-never"
+				modelID = "issue8846-sticky-never-model"
+			)
+			regTarget, errReg := manager.Register(ctx, makeTarget(authID, false))
+			if errReg != nil {
+				t.Fatalf("Register() error = %v", errReg)
+			}
+
+			explicitOpts := cliproxyexecutor.Options{
+				Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-never"}},
+				Metadata: make(map[string]any),
+			}
+			if _, errPick := selector.Pick(ctx, "antigravity", modelID, explicitOpts, []*Auth{regTarget.Clone()}); errPick != nil {
+				t.Fatalf("selector.Pick(explicit) error = %v", errPick)
+			}
+			lcpOpts := cliproxyexecutor.Options{
+				OriginalRequest: []byte(`{"messages":[{"role":"system","content":"sys-never"},{"role":"user","content":"user-never-turn-1"}]}`),
+				Metadata: map[string]any{
+					cliproxyexecutor.CallerScopeMetadataKey: "scope-never",
+				},
+			}
+			if _, errPick := selector.Pick(ctx, "antigravity", modelID, lcpOpts, []*Auth{regTarget.Clone()}); errPick != nil {
+				t.Fatalf("selector.Pick(lcp) error = %v", errPick)
+			}
+			lcpSessionID, _ := lcpOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+
+			_ = manager.recordRefreshFailure(ctx, authID, regTarget.Clone(), "", 0, false, now, tosErr)
+
+			if found, status := manager.LookupSessionAffinity("antigravity", modelID, "sess-never"); status != "bound" || found == nil || found.ID != authID {
+				t.Fatalf("rebind-on: %s explicit LookupSessionAffinity = (%v, %q), want (%q, bound)", mode, found, status, authID)
+			}
+			if found, status := manager.LookupSessionAffinity("antigravity", modelID, lcpSessionID); status != "bound" || found == nil || found.ID != authID {
+				t.Fatalf("rebind-on: %s LCP LookupSessionAffinity = (%v, %q), want (%q, bound)", mode, found, status, authID)
+			}
 		})
-		defer selector.Stop()
-		manager := NewManager(nil, selector, nil)
-
-		const (
-			authID  = "issue8846-sticky-never"
-			modelID = "issue8846-sticky-never-model"
-		)
-		regTarget, errReg := manager.Register(ctx, makeTarget(authID, false))
-		if errReg != nil {
-			t.Fatalf("Register() error = %v", errReg)
-		}
-
-		explicitOpts := cliproxyexecutor.Options{
-			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-never"}},
-			Metadata: make(map[string]any),
-		}
-		if _, errPick := selector.Pick(ctx, "antigravity", modelID, explicitOpts, []*Auth{regTarget.Clone()}); errPick != nil {
-			t.Fatalf("selector.Pick(explicit) error = %v", errPick)
-		}
-		lcpOpts := cliproxyexecutor.Options{
-			OriginalRequest: []byte(`{"messages":[{"role":"system","content":"sys-never"},{"role":"user","content":"user-never-turn-1"}]}`),
-			Metadata: map[string]any{
-				cliproxyexecutor.CallerScopeMetadataKey: "scope-never",
-			},
-		}
-		if _, errPick := selector.Pick(ctx, "antigravity", modelID, lcpOpts, []*Auth{regTarget.Clone()}); errPick != nil {
-			t.Fatalf("selector.Pick(lcp) error = %v", errPick)
-		}
-		lcpSessionID, _ := lcpOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
-
-		_ = manager.recordRefreshFailure(ctx, authID, regTarget.Clone(), "", 0, false, now, tosErr)
-
-		if found, status := manager.LookupSessionAffinity("antigravity", modelID, "sess-never"); status != "bound" || found == nil || found.ID != authID {
-			t.Fatalf("rebind-on: never explicit LookupSessionAffinity = (%v, %q), want (%q, bound)", found, status, authID)
-		}
-		if found, status := manager.LookupSessionAffinity("antigravity", modelID, lcpSessionID); status != "bound" || found == nil || found.ID != authID {
-			t.Fatalf("rebind-on: never LCP LookupSessionAffinity = (%v, %q), want (%q, bound)", found, status, authID)
-		}
-	})
+	}
 
 	t.Run("per_model_rebind_never_preserves_protected_model_and_clears_others", func(t *testing.T) {
 		const (
