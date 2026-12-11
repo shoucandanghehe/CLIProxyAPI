@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -194,5 +195,88 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCodexAstra63PersistentWireEffortAndClientVersion(t *testing.T) {
+	const completed = `{"type":"response.completed","response":{"id":"resp_astra","model":"gpt-6.3-astra","status":"completed","output":[]}}`
+	for _, transport := range []string{"http", "websocket"} {
+		t.Run(transport, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasPrefix(r.UserAgent(), "codex-tui/0.177.0 ") {
+					t.Errorf("upstream User-Agent = %q, want Codex 0.177.0", r.UserAgent())
+				}
+				if got := r.Header.Get("Version"); got != "" {
+					t.Errorf("missing client Version became %q upstream", got)
+				}
+				var body []byte
+				var errRead error
+				if transport == "websocket" {
+					upgrader := websocket.Upgrader{}
+					conn, errUpgrade := upgrader.Upgrade(w, r, nil)
+					if errUpgrade != nil {
+						t.Error(errUpgrade)
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					_, body, errRead = conn.ReadMessage()
+					if errRead == nil {
+						defer func() { _ = conn.WriteMessage(websocket.TextMessage, []byte(completed)) }()
+					}
+				} else {
+					body, errRead = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					if errRead == nil {
+						defer func() { _, _ = io.WriteString(w, "data: "+completed+"\n\n") }()
+					}
+				}
+				if errRead != nil {
+					t.Error(errRead)
+					return
+				}
+				doc := ojson.ParseBytes(body)
+				if got := doc.Get("model").String(); got != "gpt-6.3-astra" {
+					t.Errorf("upstream model = %q, want gpt-6.3-astra", got)
+				}
+				for _, path := range []string{"reasoning.effort", "input.0.reasoning.effort"} {
+					if got := doc.Get(path).String(); got != "disabled" {
+						t.Errorf("upstream %s = %q, want disabled; body=%s", path, got, body)
+					}
+				}
+			}))
+			defer server.Close()
+
+			cfg := &config.Config{}
+			auth := &cliproxyauth.Auth{
+				Provider: "codex", Attributes: map[string]string{"base_url": server.URL},
+				Metadata: map[string]any{"access_token": "test"},
+			}
+			execute := NewCodexExecutor(cfg).ExecuteStream
+			if transport == "websocket" {
+				execute = NewCodexWebsocketsExecutor(cfg).ExecuteStream
+			}
+			req := cliproxyexecutor.Request{
+				Model:   "gpt-6.3-astra",
+				Payload: []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"role":"user","content":"hi"}]}`),
+			}
+			opts := cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatCodex, ResponseFormat: sdktranslator.FormatCodex, Stream: true,
+				Headers: http.Header{http.CanonicalHeaderKey(codexResponsesLiteHeader): {"true"}},
+			}
+			result, errExec := execute(t.Context(), auth, req, opts)
+			if errExec != nil {
+				t.Fatal(errExec)
+			}
+			var sawCompletion bool
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+				sawCompletion = sawCompletion || strings.Contains(string(chunk.Payload), `"type":"response.completed"`)
+			}
+			if !sawCompletion {
+				t.Fatal("did not receive the upstream completion")
+			}
+		})
 	}
 }

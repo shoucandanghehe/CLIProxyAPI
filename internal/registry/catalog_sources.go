@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
@@ -401,22 +402,46 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	return detectChangedProviders(old, &parsed), nil
 }
 
-func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate func([]byte) error) func(context.Context, string) ([]byte, string, error) {
+func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate func([]byte) error, astraIDKey string, astraLists ...string) func(context.Context, string) ([]byte, string, error) {
 	return func(ctx context.Context, source string) ([]byte, string, error) {
 		var currentURLs []string
 		if urls != nil {
 			currentURLs = *urls
 		}
-		return catalogFetcherWithSource(embedded, currentURLs, validate)(ctx, source)
+		data, resolvedSource, errFetch := catalogFetcherWithSource(embedded, currentURLs, validate)(ctx, source)
+		if errFetch != nil || source != "" || len(astraLists) == 0 {
+			return data, resolvedSource, errFetch
+		}
+
+		// Keep the local Astra entry until the default feeds publish their own.
+		// Explicit catalog sources still control which models are available.
+		var doc *ojson.Doc
+		for _, list := range astraLists {
+			path := list + ".#(" + astraIDKey + `=="gpt-6.3-astra")`
+			if ojson.GetBytesNoCopy(data, path).Exists() {
+				continue
+			}
+			if doc == nil {
+				doc = ojson.NewDoc(data)
+			}
+			entry := ojson.GetBytesNoCopy(embedded, path)
+			if errSet := doc.SetRaw(list+".-1", entry.Raw); errSet != nil {
+				return nil, resolvedSource, errSet
+			}
+		}
+		if doc != nil {
+			data = doc.Bytes()
+		}
+		return data, resolvedSource, nil
 	}
 }
 
 var generalCatalogUpdater = &catalogUpdater{
-	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedModelsJSON, &modelsURLs, validateCatalogBytes),
+	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedModelsJSON, &modelsURLs, validateCatalogBytes, "id", "codex-team", "codex-plus", "codex-pro"),
 	publish:         publishCatalogBytes,
 }
 var codexCatalogUpdater = &catalogUpdater{
-	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON),
+	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON, "slug", "models"),
 	publish: func(data []byte) ([]string, error) {
 		changed, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
 		if errLoad == nil && changed {
@@ -426,7 +451,7 @@ var codexCatalogUpdater = &catalogUpdater{
 	},
 }
 var devinCatalogUpdater = &catalogUpdater{
-	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedDevinModelsJSON, &devinModelsURLs, validateDevinCatalogBytes),
+	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedDevinModelsJSON, &devinModelsURLs, validateDevinCatalogBytes, ""),
 	publish: func(data []byte) ([]string, error) {
 		changed, errLoad := loadDevinModelsFromBytes(data, "catalog")
 		if errLoad == nil && changed {

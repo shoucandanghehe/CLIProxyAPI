@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestCatalogFetcherSources(t *testing.T) {
@@ -66,6 +67,63 @@ func TestCatalogFetcherSources(t *testing.T) {
 			}
 			if _, errFetch := fetch(context.Background(), path); errFetch == nil {
 				t.Fatal("file was not reread")
+			}
+		})
+	}
+}
+
+func TestDefaultCodexCatalogFeedsRetainAstra63(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		updater  *catalogUpdater
+		urls     *[]string
+		embedded []byte
+		idKey    string
+		lists    []string
+	}{
+		{"general", generalCatalogUpdater, &modelsURLs, embeddedModelsJSON, "id", []string{"codex-team", "codex-plus", "codex-pro"}},
+		{"client", codexCatalogUpdater, &codexClientModelsURLs, embeddedCodexClientModelsJSON, "slug", []string{"models"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := strings.ReplaceAll(string(tc.embedded), `"`+tc.idKey+`": "gpt-6.3-astra"`, `"`+tc.idKey+`": "other-model"`)
+			current := strings.ReplaceAll(string(tc.embedded), `"description": "`, `"description": "From the default feed: `)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/current" {
+					_, _ = io.WriteString(w, current)
+					return
+				}
+				_, _ = io.WriteString(w, old)
+			}))
+			t.Cleanup(server.Close)
+			previous := *tc.urls
+			t.Cleanup(func() { *tc.urls = previous })
+			for _, source := range []struct {
+				name       string
+				defaultURL string
+				explicit   string
+				wantModel  bool
+			}{
+				{"default old feed", server.URL, "", true},
+				{"default current feed", server.URL + "/current", "", true},
+				{"explicit source", server.URL + "/current", server.URL, false},
+			} {
+				t.Run(source.name, func(t *testing.T) {
+					*tc.urls = []string{source.defaultURL}
+					body, _, errFetch := tc.updater.fetchCatalog(t.Context(), source.explicit)
+					if errFetch != nil {
+						t.Fatal(errFetch)
+					}
+					for _, list := range tc.lists {
+						path := list + ".#(" + tc.idKey + `=="gpt-6.3-astra")#`
+						matches := ojson.GetBytesNoCopy(body, path).Array()
+						if (len(matches) == 1) != source.wantModel || len(matches) > 1 {
+							t.Errorf("%s has %d Astra entries; want model=%t", list, len(matches), source.wantModel)
+						}
+					}
+					if strings.HasSuffix(source.defaultURL, "/current") && source.explicit == "" && string(body) != current {
+						t.Fatal("current feed was modified")
+					}
+				})
 			}
 		})
 	}

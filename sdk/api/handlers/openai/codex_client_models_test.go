@@ -1,8 +1,12 @@
 package openai
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -130,6 +134,47 @@ func TestCodexClientModelsResponseClientVersionFiltering(t *testing.T) {
 	}
 	if !hasUltra {
 		t.Fatal("0.149.1 expected ultra reasoning effort to be preserved")
+	}
+}
+
+func TestOpenAIModelsAstra63PersistentRequiresCodex0177(t *testing.T) {
+	const slug = "gpt-6.3-astra"
+	const clientID = "astra-63-catalog-test"
+	info := registry.LookupStaticModelInfoByChannel(slug, "codex")
+	if info == nil {
+		t.Fatalf("Codex model %s missing from routing catalog", slug)
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(clientID, "codex", []*registry.ModelInfo{info})
+	t.Cleanup(func() { models.UnregisterClient(clientID) })
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{}, nil))
+
+	for _, tc := range []struct {
+		version    string
+		persistent bool
+	}{
+		{"0.176.0", false},
+		{"0.177.0", true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+tc.version, nil)
+			handler.OpenAIModels(ctx)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("GET /v1/models returned %d: %s", recorder.Code, recorder.Body)
+			}
+			model := ojson.GetBytesNoCopy(recorder.Body.Bytes(), `models.#(slug=="gpt-6.3-astra")`)
+			if got := model.Get("minimal_client_version").String(); got != "0.177.0" {
+				t.Errorf("minimal_client_version = %q, want 0.177.0", got)
+			}
+			if got := model.Get(`supported_reasoning_levels.#(effort=="persistent")`).Exists(); got != tc.persistent {
+				t.Errorf("persistent advertised = %t, want %t", got, tc.persistent)
+			}
+			if tc.persistent && !model.Get("model_messages.persistent_turn_budget").IsObject() {
+				t.Error("persistent turn budget missing from model metadata")
+			}
+		})
 	}
 }
 
