@@ -203,8 +203,8 @@ func TestCodexAstra63PersistentWireEffortAndClientVersion(t *testing.T) {
 	for _, transport := range []string{"http", "websocket"} {
 		t.Run(transport, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !strings.HasPrefix(r.UserAgent(), "codex-tui/0.177.0 ") {
-					t.Errorf("upstream User-Agent = %q, want Codex 0.177.0", r.UserAgent())
+				if !strings.HasPrefix(r.UserAgent(), "codex-tui/0.177.1 ") {
+					t.Errorf("upstream User-Agent = %q, want Codex 0.177.1", r.UserAgent())
 				}
 				if got := r.Header.Get("Version"); got != "" {
 					t.Errorf("missing client Version became %q upstream", got)

@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	codexClientVersion         = "0.177.0"
+	codexClientVersion         = "0.177.1"
 	codexUserAgent             = "codex-tui/" + codexClientVersion + " (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; " + codexClientVersion + ")"
 	codexOriginator            = "codex-tui"
 	codexDefaultImageToolModel = "gpt-image-2"
