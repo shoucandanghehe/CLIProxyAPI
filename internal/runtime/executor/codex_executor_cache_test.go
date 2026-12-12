@@ -121,8 +121,8 @@ func TestCodexPromptCacheHeaderSessions(t *testing.T) {
 					if errWS != nil {
 						t.Fatal(errWS)
 					}
-					if ojson.GetBytes(wsBody, "prompt_cache_key").String() != key || headerValueCaseInsensitive(wsHeaders, "session_id") != key {
-						t.Fatalf("WebSocket body and session_id must match HTTP cache key %q", key)
+					if ojson.GetBytes(wsBody, "prompt_cache_key").String() != key || wsHeaders.Get("Session-Id") != key {
+						t.Fatalf("WebSocket body and Session-Id must match HTTP cache key %q", key)
 					}
 					return key
 				}

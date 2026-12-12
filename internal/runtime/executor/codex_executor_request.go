@@ -30,9 +30,9 @@ import (
 )
 
 const (
-	codexClientVersion         = "0.177.1"
-	codexUserAgent             = "codex-tui/" + codexClientVersion + " (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; " + codexClientVersion + ")"
+	codexClientVersion         = "0.177.3"
 	codexOriginator            = "codex-tui"
+	codexUserAgent             = codexOriginator + "/" + codexClientVersion + " (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (" + codexOriginator + "; " + codexClientVersion + ")"
 	codexDefaultImageToolModel = "gpt-image-2"
 	codexResponsesLiteHeader   = "X-OpenAI-Internal-Codex-Responses-Lite"
 )
@@ -546,7 +546,7 @@ func applyModelHeaderOverrides(headers http.Header, modelName string) {
 		headers.Set(key, value)
 	}
 	if strings.Contains(headers.Get("User-Agent"), "Mac OS") && codexSessionHeaderValue(headers) == "" {
-		headers.Set("Session_id", uuid.NewString())
+		headers.Set("Session-Id", uuid.NewString())
 	}
 }
 
@@ -704,6 +704,19 @@ func applyCodexHeadersFromSources(r *http.Request, auth *cliproxyauth.Auth, toke
 	applyCodexHeadersWithSIWC(r, auth, codexUseSIWCForRequest(r.Context(), auth, ginHeaders), token, stream, cfg, ginHeaders)
 }
 
+func applyCodexClientHeaders(headers, client http.Header) {
+	misc.EnsureHeader(headers, client, "Version", "")
+	misc.EnsureHeader(headers, client, "X-Codex-Turn-Metadata", "")
+	misc.EnsureHeader(headers, client, "X-Codex-Turn-State", "")
+	misc.EnsureHeader(headers, client, "X-Client-Request-Id", "")
+	misc.EnsureHeader(headers, client, "X-Codex-Window-Id", "")
+	misc.EnsureHeader(headers, client, "Thread-Id", "")
+	misc.EnsureHeader(headers, client, "X-OpenAI-Subagent", "")
+	misc.EnsureHeader(headers, client, "X-Codex-Parent-Thread-Id", "")
+	ensureMultiValueHeader(headers, client, "X-Codex-Exclude")
+	ensureMultiValueHeader(headers, client, "X-Codex-Exclude-Stream-Fields")
+}
+
 func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC bool, token string, stream bool, cfg *config.Config, ginHeaders http.Header) {
 	r.Header.Set("Content-Type", "application/json")
 	if strings.TrimSpace(token) != "" {
@@ -733,16 +746,9 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 		return
 	}
 
+	applyCodexClientHeaders(r.Header, ginHeaders)
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Beta-Features", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "Version", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Turn-Metadata", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Turn-State", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "X-Client-Request-Id", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "X-Codex-Window-Id", "")
-	misc.EnsureHeader(r.Header, ginHeaders, "Thread-Id", "")
 	misc.EnsureHeader(r.Header, ginHeaders, "Session-Id", "")
-	ensureMultiValueHeader(r.Header, ginHeaders, "X-Codex-Exclude")
-	ensureMultiValueHeader(r.Header, ginHeaders, "X-Codex-Exclude-Stream-Fields")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Openai-Internal-Codex-Responses-Lite", "")
 
 	cfgUserAgent, _ := codexHeaderDefaults(cfg, auth)
@@ -876,6 +882,7 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	}
 	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
+	headers.Set("Version", codexClientVersion)
 }
 
 func normalizeCodexInstructions(body []byte, nativeRequest ...bool) []byte {

@@ -51,11 +51,13 @@ func TestCodexHTTPHeaderPassthrough_Issue8878(t *testing.T) {
 				auth := codexOAuthTestAuth(server.URL)
 				clientHeaders := http.Header{
 					"Thread-Id":                     []string{"thread-8878"},
+					"X-OpenAI-Subagent":             []string{"collab_spawn"},
+					"X-Codex-Parent-Thread-Id":      []string{"parent-8878"},
 					"X-Client-Request-Id":           []string{"req-8878"},
 					"X-Codex-Window-Id":             []string{"win-8878:0"},
 					"X-Codex-Turn-Metadata":         []string{`{"turn_id":"turn-8878"}`},
 					"X-Codex-Beta-Features":         []string{"responses_websockets,multi_agent"},
-					"Version":                       []string{"0.174.0"},
+					"Version":                       []string{"0.172.0"},
 					"X-Codex-Exclude":               []string{"reasoning_encrypted", "internal_meta"},
 					"X-Codex-Exclude-Stream-Fields": []string{"obfuscation", "logprobs"},
 				}
@@ -87,12 +89,17 @@ func TestCodexHTTPHeaderPassthrough_Issue8878(t *testing.T) {
 
 				got := <-captured
 				wantSingleHeaders := map[string]string{
-					"Thread-Id":             "thread-8878",
-					"X-Client-Request-Id":   "req-8878",
-					"X-Codex-Window-Id":     "win-8878:0",
-					"X-Codex-Turn-Metadata": `{"turn_id":"turn-8878"}`,
-					"X-Codex-Beta-Features": "responses_websockets,multi_agent",
-					"Version":               "0.174.0",
+					"Thread-Id":                "thread-8878",
+					"X-OpenAI-Subagent":        "collab_spawn",
+					"X-Codex-Parent-Thread-Id": "parent-8878",
+					"X-Client-Request-Id":      "req-8878",
+					"X-Codex-Window-Id":        "win-8878:0",
+					"X-Codex-Turn-Metadata":    `{"turn_id":"turn-8878"}`,
+					"X-Codex-Beta-Features":    "responses_websockets,multi_agent",
+					"Version":                  "0.177.3",
+				}
+				if disableCloaking {
+					wantSingleHeaders["Version"] = "0.172.0"
 				}
 				for key, want := range wantSingleHeaders {
 					if val := got.Get(key); val != want {
@@ -231,7 +238,7 @@ func TestCodexWebsocketHeaderPassthrough_Issue8878(t *testing.T) {
 					"X-Codex-Window-Id":             []string{"win-ws-8878:0"},
 					"X-Codex-Turn-Metadata":         []string{`{"turn_id":"turn-ws-8878"}`},
 					"x-codex-beta-features":         []string{"responses_websockets,multi_agent"},
-					"Version":                       []string{"0.174.0"},
+					"Version":                       []string{"0.172.0"},
 					"X-Codex-Exclude":               []string{"reasoning_encrypted", "internal_meta"},
 					"X-Codex-Exclude-Stream-Fields": []string{"obfuscation", "logprobs"},
 				}
@@ -244,7 +251,10 @@ func TestCodexWebsocketHeaderPassthrough_Issue8878(t *testing.T) {
 					"X-Codex-Window-Id":     "win-ws-8878:0",
 					"X-Codex-Turn-Metadata": `{"turn_id":"turn-ws-8878"}`,
 					"X-Codex-Beta-Features": "responses_websockets,multi_agent",
-					"Version":               "0.174.0",
+					"Version":               "0.177.3",
+				}
+				if disableCloaking {
+					wantSingleHeaders["Version"] = "0.172.0"
 				}
 				for key, want := range wantSingleHeaders {
 					if val := got.Get(key); val != want {
@@ -327,13 +337,17 @@ func TestCodexWebsocketHeaderPassthrough_Issue8878(t *testing.T) {
 		auth := codexOAuthTestAuth(server.URL)
 		clientHeaders := http.Header{
 			"Thread-Id":                     []string{"thread-ws-live"},
+			"Session-Id":                    []string{"session-ws-live"},
+			"x-openai-subagent":             []string{"collab_spawn"},
+			"x-codex-parent-thread-id":      []string{"parent-ws-live"},
+			"Version":                       []string{"0.172.0"},
 			"X-Codex-Window-Id":             []string{"win-ws-live:1"},
 			"X-Codex-Exclude":               []string{"exclude_a", "exclude_b"},
 			"X-Codex-Exclude-Stream-Fields": []string{"stream_a", "stream_b"},
 		}
 		req := cliproxyexecutor.Request{
 			Model:   "gpt-5.6-sol",
-			Payload: []byte(`{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`),
+			Payload: []byte(`{"model":"gpt-5.6-sol","prompt_cache_key":"cache-ws-live","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`),
 		}
 		opts := cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FormatOpenAIResponse,
@@ -352,11 +366,20 @@ func TestCodexWebsocketHeaderPassthrough_Issue8878(t *testing.T) {
 
 		got := <-captured
 		for key, want := range map[string]string{
-			"Thread-Id":         "thread-ws-live",
-			"X-Codex-Window-Id": "win-ws-live:1",
+			"Thread-Id":                "thread-ws-live",
+			"Session-Id":               "session-ws-live",
+			"X-OpenAI-Subagent":        "collab_spawn",
+			"X-Codex-Parent-Thread-Id": "parent-ws-live",
+			"Version":                  "0.177.3",
+			"X-Codex-Window-Id":        "win-ws-live:1",
 		} {
 			if val := got.Get(key); val != want {
 				t.Errorf("ws handshake header %s = %q, want %q", key, val, want)
+			}
+		}
+		for _, key := range []string{"session_id", "conversation_id"} {
+			if val := got.Get(key); val != "" {
+				t.Errorf("unexpected ws handshake header %s = %q", key, val)
 			}
 		}
 		for key, want := range map[string][]string{

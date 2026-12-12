@@ -71,8 +71,7 @@ func applyCodexPromptCacheHeadersWithContextDoc(ctx context.Context, from sdktra
 	changed := false
 	if cacheID != "" {
 		changed = helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
-		setHeaderCasePreserved(headers, "session_id", cacheID)
-		headers.Set("Conversation_id", cacheID)
+		headers.Set("Session-Id", cacheID)
 	}
 	return headers, changed, nil
 }
@@ -95,9 +94,13 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	}
 
 	if codexUseSIWCForRequest(ctx, auth, clientHeaders...) {
-		deleteHeaderCaseInsensitive(headers, "conversation_id")
-		ensureCodexWebsocketSessionHeader(headers, ginHeaders, "")
-		if sessionID := codexSessionHeaderValue(headers); sessionID != "" {
+		sessionID := codexSessionHeaderValue(headers)
+		if sessionID == "" {
+			sessionID = codexSessionHeaderValue(ginHeaders)
+		}
+		if sessionID != "" {
+			headers.Del("Session-Id")
+			setHeaderCasePreserved(headers, "session_id", sessionID)
 			headers.Set("X-Client-Request-Id", sessionID)
 		} else {
 			misc.EnsureHeader(headers, ginHeaders, "X-Client-Request-Id", "")
@@ -129,15 +132,8 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 			headers.Set("x-codex-beta-features", cfgBetaFeatures)
 		}
 	}
-	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-state", "")
-	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-metadata", "")
-	misc.EnsureHeader(headers, ginHeaders, "x-client-request-id", "")
-	misc.EnsureHeader(headers, ginHeaders, "x-codex-window-id", "")
-	misc.EnsureHeader(headers, ginHeaders, "thread-id", "")
-	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude")
-	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude-stream-fields")
+	applyCodexClientHeaders(headers, ginHeaders)
 	misc.EnsureHeader(headers, ginHeaders, "x-responsesapi-include-timing-metrics", "")
-	misc.EnsureHeader(headers, ginHeaders, "Version", "")
 	if nativeRequest {
 		misc.EnsureHeader(headers, ginHeaders, codexResponsesLiteHeader, "")
 	}
@@ -155,14 +151,8 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 		betaHeader = codexResponsesWebsocketBetaHeaderValue
 	}
 	headers.Set("OpenAI-Beta", betaHeader)
-	sessionFallback := ""
-	if strings.Contains(headers.Get("User-Agent"), "Mac OS") {
-		sessionFallback = uuid.NewString()
-	}
-	ensureCodexWebsocketSessionHeader(headers, ginHeaders, sessionFallback)
 	if nativeRequest && isCodexCloakingDisabled(cfg, auth) {
-		deleteHeaderCaseInsensitive(headers, "session_id")
-		deleteHeaderCaseInsensitive(headers, "conversation_id")
+		headers.Del("Session-Id")
 		for key, values := range ginHeaders {
 			switch strings.ToLower(key) {
 			case "session-id", "session_id", "conversation_id", "x-codex-routing-hint":
@@ -170,6 +160,10 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 				headers[key] = append([]string(nil), values...)
 			}
 		}
+	} else if sessionID := codexSessionHeaderValue(ginHeaders); sessionID != "" {
+		headers.Set("Session-Id", sessionID)
+	} else if headers.Get("Session-Id") == "" && strings.Contains(headers.Get("User-Agent"), "Mac OS") {
+		headers.Set("Session-Id", uuid.NewString())
 	}
 	if originator := strings.TrimSpace(ginHeaders.Get("Originator")); originator != "" {
 		headers.Set("Originator", originator)
@@ -197,25 +191,8 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	return headers
 }
 
-func ensureCodexWebsocketSessionHeader(target http.Header, source http.Header, fallbackValue string) {
-	if target == nil {
-		return
-	}
-	sessionID := codexSessionHeaderValue(target)
-	if sessionID == "" {
-		sessionID = codexSessionHeaderValue(source)
-	}
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(fallbackValue)
-	}
-	if sessionID != "" {
-		setHeaderCasePreserved(target, "session_id", sessionID)
-	}
-	deleteHeaderCaseInsensitive(target, "Session-Id")
-}
-
 func codexSessionHeaderValue(headers http.Header) string {
-	for _, key := range []string{"Session-Id", "Session_id", "session_id"} {
+	for _, key := range []string{"Session-Id", "session_id"} {
 		if value := strings.TrimSpace(headerValueCaseInsensitive(headers, key)); value != "" {
 			return value
 		}
@@ -269,47 +246,6 @@ func setHeaderCasePreserved(headers http.Header, key string, value string) {
 	}
 	deleteHeaderCaseInsensitive(headers, key)
 	headers[key] = []string{value}
-}
-
-func setCodexSessionHeaderCasePreserved(headers http.Header, fallbackKey string, value string) {
-	if headers == nil {
-		return
-	}
-	fallbackKey = strings.TrimSpace(fallbackKey)
-	value = strings.TrimSpace(value)
-	if fallbackKey == "" || value == "" {
-		return
-	}
-
-	selectedKey := ""
-	if _, ok := headers[fallbackKey]; ok && codexSessionHeaderKeyUsesUnderscore(fallbackKey) {
-		selectedKey = fallbackKey
-	} else {
-		for existingKey := range headers {
-			if codexSessionHeaderKeyUsesUnderscore(existingKey) {
-				selectedKey = existingKey
-				break
-			}
-		}
-	}
-	if selectedKey == "" {
-		selectedKey = fallbackKey
-	}
-	for existingKey := range headers {
-		if codexSessionHeaderKey(existingKey) && existingKey != selectedKey {
-			delete(headers, existingKey)
-		}
-	}
-	headers[selectedKey] = []string{value}
-}
-
-func codexSessionHeaderKey(key string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	return normalized == "session_id" || normalized == "session-id"
-}
-
-func codexSessionHeaderKeyUsesUnderscore(key string) bool {
-	return strings.ToLower(strings.TrimSpace(key)) == "session_id"
 }
 
 func headerValueCaseInsensitive(headers http.Header, key string) string {

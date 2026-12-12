@@ -1246,7 +1246,7 @@ func TestApplyCodexWebsocketHeadersPassesThroughClientIdentityHeadersWhenCloakin
 		"X-Codex-Window-Id":     "window-1",
 	})
 
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{"session_id": {"cache-key"}, "Conversation_id": {"cache-key"}}, auth, "", cfg, true)
+	headers := applyCodexWebsocketHeaders(ctx, http.Header{"Session-Id": {"cache-key"}}, auth, "", cfg, true)
 
 	if got := headers.Get("Originator"); got != "Codex Desktop" {
 		t.Fatalf("Originator = %s, want %s", got, "Codex Desktop")
@@ -1325,12 +1325,12 @@ func TestApplyCodexWebsocketHeadersNativeSessionCombinations(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		for _, withCacheAliases := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/cache_aliases=%t", tt.name, withCacheAliases), func(t *testing.T) {
+		for _, withCacheKey := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cache_key=%t", tt.name, withCacheKey), func(t *testing.T) {
 				ctx := contextWithGinHeaders(tt.clientHeaders)
 				initialHeaders := http.Header{}
-				if withCacheAliases {
-					initialHeaders = http.Header{"session_id": {"cache-alias"}, "Conversation_id": {"cache-alias"}}
+				if withCacheKey {
+					initialHeaders.Set("Session-Id", "cache-key")
 				}
 				got := applyCodexWebsocketHeaders(ctx, initialHeaders, auth, "", cfg, true)
 
@@ -1374,11 +1374,11 @@ func TestApplyCodexWebsocketHeadersCanonicalizesLegacyUnderscoreSessionHeader(t 
 
 	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", nil, false)
 
-	if got := headers["session_id"]; len(got) != 1 || got[0] != "legacy-underscore-session" {
-		t.Fatalf("session_id = %#v, want [legacy-underscore-session]", got)
+	if got := headers.Get("Session-Id"); got != "legacy-underscore-session" {
+		t.Fatalf("Session-Id = %q, want legacy-underscore-session", got)
 	}
-	if got := headers.Get("Session-Id"); got != "" {
-		t.Fatalf("Session-Id = %s, want empty", got)
+	if got := headerValueCaseInsensitive(headers, "session_id"); got != "" {
+		t.Fatalf("unexpected session_id = %q", got)
 	}
 }
 
@@ -1522,19 +1522,18 @@ func TestApplyCodexWebsocketHeadersUsesCanonicalAccountHeader(t *testing.T) {
 	}
 }
 
-func TestApplyCodexPromptCacheHeadersSetsSessionIDAndLegacyConversation(t *testing.T) {
+func TestApplyCodexPromptCacheHeadersSetsCanonicalSessionID(t *testing.T) {
 	req := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"prompt_cache_key":"cache-1"}`)}
 
 	_, headers := applyCodexPromptCacheHeaders("openai-response", req, []byte(`{"model":"gpt-5-codex"}`))
 
-	if got := headers["session_id"]; len(got) != 1 || got[0] != "cache-1" {
-		t.Fatalf("session_id = %#v, want [cache-1]", got)
+	if got := headers.Get("Session-Id"); got != "cache-1" {
+		t.Fatalf("Session-Id = %q, want cache-1", got)
 	}
-	if got := headers.Get("Session-Id"); got != "" {
-		t.Fatalf("Session-Id = %s, want empty", got)
-	}
-	if got := headers.Get("Conversation_id"); got != "cache-1" {
-		t.Fatalf("Conversation_id = %s, want cache-1", got)
+	for _, key := range []string{"session_id", "conversation_id"} {
+		if got := headerValueCaseInsensitive(headers, key); got != "" {
+			t.Fatalf("unexpected %s = %q", key, got)
+		}
 	}
 }
 
@@ -1551,11 +1550,8 @@ func TestApplyCodexPromptCacheHeadersUsesDerivedSessionUUID(t *testing.T) {
 	if _, errParse := uuid.Parse(cacheKey); errParse != nil {
 		t.Fatalf("prompt_cache_key %q is not a UUID: %v", cacheKey, errParse)
 	}
-	if got := headers["session_id"]; len(got) != 1 || got[0] != cacheKey {
-		t.Fatalf("session_id = %#v, want [%q]", got, cacheKey)
-	}
-	if got := headers.Get("Conversation_id"); got != cacheKey {
-		t.Fatalf("Conversation_id = %q, want %q", got, cacheKey)
+	if got := headers.Get("Session-Id"); got != cacheKey {
+		t.Fatalf("Session-Id = %q, want %q", got, cacheKey)
 	}
 }
 
@@ -1614,11 +1610,11 @@ func TestApplyCodexPromptCacheHeadersClaudeUsesClaudeCodeSessionID(t *testing.T)
 	if secondKey != firstKey {
 		t.Fatalf("same Claude Code session_id produced different websocket prompt_cache_key: first=%q second=%q", firstKey, secondKey)
 	}
-	if got := firstHeaders["session_id"]; len(got) != 1 || got[0] != firstKey {
-		t.Fatalf("first session_id = %#v, want [%q]", got, firstKey)
+	if got := firstHeaders.Get("Session-Id"); got != firstKey {
+		t.Fatalf("first Session-Id = %q, want %q", got, firstKey)
 	}
-	if got := secondHeaders["session_id"]; len(got) != 1 || got[0] != firstKey {
-		t.Fatalf("second session_id = %#v, want [%q]", got, firstKey)
+	if got := secondHeaders.Get("Session-Id"); got != firstKey {
+		t.Fatalf("second Session-Id = %q, want %q", got, firstKey)
 	}
 }
 
@@ -1883,8 +1879,8 @@ func TestApplyModelHeaderOverridesFromModelConfig(t *testing.T) {
 	if got := req.Header.Get("User-Agent"); got != wantUA {
 		t.Fatalf("User-Agent = %q, want %q", got, wantUA)
 	}
-	if got := codexSessionHeaderValue(req.Header); got == "" {
-		t.Fatal("expected Session_id to be set for Mac OS User-Agent override")
+	if got := req.Header.Get("Session-Id"); got == "" {
+		t.Fatal("expected Session-Id to be set for Mac OS User-Agent override")
 	}
 
 	applyModelHeaderOverrides(req.Header, "gpt-5.4")
