@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -130,6 +131,22 @@ func TestReadRawRequestBodyContentLengthHint(t *testing.T) {
 		})
 		if res.AllocedBytesPerOp() > int64(len(payload))+64*1024 {
 			t.Fatalf("readAllWithContentLengthHint allocated %d B/op for %d byte payload", res.AllocedBytesPerOp(), len(payload))
+		}
+	})
+
+	t.Run("large inline media", func(t *testing.T) {
+		body := []byte(`{"inlineData":{"mimeType":"image/png","data":"` + strings.Repeat("A", 12<<20) + `"}}`)
+		res := testing.Benchmark(func(b *testing.B) {
+			for b.Loop() {
+				got, err := readAllWithContentLengthHint(bytes.NewReader(body), int64(len(body)), 0)
+				if err != nil || !bytes.Equal(got, body) {
+					b.Fatalf("read failed: len=%d err=%v", len(got), err)
+				}
+			}
+		})
+		t.Logf("allocated %d B/op for %d-byte media request", res.AllocedBytesPerOp(), len(body))
+		if res.AllocedBytesPerOp() > int64(3*len(body)) {
+			t.Fatal("repeatedly copied large media request")
 		}
 	})
 
