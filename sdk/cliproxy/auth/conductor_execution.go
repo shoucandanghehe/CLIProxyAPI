@@ -2101,7 +2101,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		executor = executorForAuth(executor, auth)
 		var authErr error
 		didRefreshOnUnauthorized := false
-		for _, upstreamModel := range models {
+		var sessionRetry codexSessionRetry
+		for idx := 0; idx < len(models); idx++ {
+			upstreamModel := models[idx]
 			execCtx = m.newUpstreamAttemptContext(execCtx)
 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 			execReq := req
@@ -2130,6 +2132,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				payload = execReq.Payload
 			}
 			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
+			if errWait := sessionRetry.wait(execCtx, m, auth, m.codexSessionKey(provider, auth.ID, resultModel, execOpts)); errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
 			var errIntercept error
 			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
 			var routeErr *requestRouteError
@@ -2239,6 +2244,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
 				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
+				}
+				if !okAction && errIntercept == nil && m.recordCodexSessionLimit(execCtx, auth, result, sessionRetry.attempt) {
+					sessionRetry.lastErr = errExec
+					sessionRetry.attempt++
+					idx--
+					continue
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)

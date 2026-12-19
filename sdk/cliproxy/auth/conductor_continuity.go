@@ -128,11 +128,16 @@ func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session 
 	return false, nil
 }
 
-// HasSchedulerContinuity reports whether the active plugin scheduler supports bounded continuity.
+// HasSchedulerContinuity reports whether scheduling can hold a request for a bounded wait.
 func (m *Manager) HasSchedulerContinuity() bool {
 	if m != nil && m.HomeEnabled() {
 		_, supported := m.canRunCodexContinuity(context.Background(), []string{"codex"})
 		return supported
+	}
+	if m != nil {
+		if selector, ok := m.Selector().(*SessionAffinitySelector); ok && selector.quotaOnlyFailover {
+			return true
+		}
 	}
 	return m.snapshotSchedulerContinuity() != nil
 }

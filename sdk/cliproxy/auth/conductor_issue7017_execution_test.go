@@ -107,6 +107,60 @@ func issue7017Setup(t *testing.T, retry int, maxWait time.Duration, execErr erro
 	return manager, executor
 }
 
+type sessionWaitStarted chan struct{}
+
+func (s sessionWaitStarted) OnContinuityWaitStart() { close(s) }
+func (s sessionWaitStarted) OnContinuityWaitEnd()   {}
+
+func TestCodexSessionLimitCancelAndBudget(t *testing.T) {
+	hint := 15 * time.Second
+	manager, executor := issue7017Setup(t, 2, 20*time.Second, issue7017HintError{msg: issue7017TurnBody(), hint: &hint}, "session-limit")
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, RebindOn: SessionAffinityRebindOnQuotaOnly})
+	t.Cleanup(selector.Stop)
+	manager.SetSelector(selector)
+	execute := func(ctx context.Context, session string) error {
+		_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-6.1-sol"}, cliproxyexecutor.Options{Headers: http.Header{"Session-Id": {session}}})
+		return err
+	}
+	started := make(sessionWaitStarted)
+	ctx, cancel := context.WithCancel(cliproxyexecutor.WithContinuityWaitObserver(t.Context(), started))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- execute(ctx, "limited") }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("request ended before waiting: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing wait notification")
+	}
+	executor.err = nil
+	if err := execute(t.Context(), "other"); err != nil {
+		t.Fatalf("unrelated session blocked during wait: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("cancelled wait returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled wait stayed open")
+	}
+	if calls := executor.callIDs(); len(calls) != 2 {
+		t.Fatalf("unexpected replay after cancellation: %v", calls)
+	}
+
+	clock := newFakeContinuityClock(time.Now())
+	manager.SetContinuityClockForTest(clock)
+	executor.err = issue7017HintError{msg: issue7017TurnBody(), hint: &hint}
+	start := clock.Now()
+	err := execute(t.Context(), "repeated")
+	if statusCodeFromError(err) != 429 || clock.Now().Sub(start) != hint || len(executor.callIDs()) != 4 {
+		t.Fatalf("expected two attempts within cumulative wait budget, got %v after %v, calls %v", err, clock.Now().Sub(start), executor.callIDs())
+	}
+}
+
 func TestIssue7017ExecuteSingleCredentialTerminalRetryAfter(t *testing.T) {
 	hint := 256 * time.Second
 	manager, executor := issue7017Setup(t, 0, 0, issue7017HintError{msg: issue7017TurnBody(), hint: &hint}, "turn-single")

@@ -1323,11 +1323,14 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 
 type ordinary429CodexExecutor struct {
 	sseContinuityCodexExecutor
-	calls atomic.Int32
+	calls   atomic.Int32
+	recover bool
 }
 
-func (e *ordinary429CodexExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-	e.calls.Add(1)
+func (e *ordinary429CodexExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	if e.calls.Add(1) > 1 && e.recover {
+		return e.sseContinuityCodexExecutor.ExecuteStream(ctx, auth, req, opts)
+	}
 	ch := make(chan coreexecutor.StreamChunk, 1)
 	ch <- coreexecutor.StreamChunk{Err: &coreauth.Error{
 		Code:       "rate_limit_exceeded",
@@ -1336,6 +1339,76 @@ func (e *ordinary429CodexExecutor) ExecuteStream(_ context.Context, _ *coreauth.
 	}}
 	close(ch)
 	return &coreexecutor.StreamResult{Chunks: ch}, nil
+}
+
+func TestResponsesSessionLimitKeepAlive(t *testing.T) {
+	defer handlers.SetContinuityKeepAliveIntervalForTest(20 * time.Millisecond)()
+	for _, transport := range []string{"sse", "websocket"} {
+		t.Run(transport, func(t *testing.T) {
+			selector := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+				Fallback: &coreauth.RoundRobinSelector{}, RebindOn: coreauth.SessionAffinityRebindOnQuotaOnly,
+			})
+			t.Cleanup(selector.Stop)
+			manager := coreauth.NewManager(nil, selector, nil)
+			manager.SetRetryConfig(1, 3*time.Second, 0)
+			exec := &ordinary429CodexExecutor{recover: true}
+			manager.RegisterExecutor(exec)
+			auth := &coreauth.Auth{ID: "session-limit-" + transport, Provider: "codex", Status: coreauth.StatusActive}
+			if _, err := manager.Register(t.Context(), auth); err != nil {
+				t.Fatal(err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5-codex"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+			router := gin.New()
+			router.GET("/v1/responses", h.ResponsesWebsocket)
+			router.POST("/v1/responses", h.Responses)
+			server := httptest.NewServer(router)
+			defer server.Close()
+			headers := http.Header{"Session-Id": {"limited"}}
+			if transport == "websocket" {
+				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", headers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				ping := false
+				pong := conn.PingHandler()
+				conn.SetPingHandler(func(payload string) error { ping = true; return pong(payload) })
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-5-codex","input":[]}`)); err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, payload, err := conn.ReadMessage()
+				if err != nil || !ping || !strings.Contains(string(payload), "response.completed") {
+					t.Fatalf("ping=%v response=%s err=%v", ping, payload, err)
+				}
+			} else {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header = headers
+				resp, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				scanner := bufio.NewScanner(resp.Body)
+				if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), ": keep-alive") {
+					t.Fatalf("expected heartbeat before retry, got %q (%v)", scanner.Text(), scanner.Err())
+				}
+				for scanner.Scan() && !strings.Contains(scanner.Text(), "response.completed") {
+				}
+				if !strings.Contains(scanner.Text(), "response.completed") {
+					t.Fatalf("missing completion after heartbeat: %v", scanner.Err())
+				}
+			}
+			if got := exec.calls.Load(); got != 2 {
+				t.Fatalf("got %d attempts, want initial rejection and one retry", got)
+			}
+		})
+	}
 }
 
 func TestResponsesSSEBootstrapRetriesDoNotReenterPreAdmissionAfterOrdinary429(t *testing.T) {

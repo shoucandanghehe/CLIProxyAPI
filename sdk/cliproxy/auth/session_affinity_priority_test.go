@@ -1242,12 +1242,16 @@ func TestManagerQuotaOnlyAffinitySwitchesOnConfirmedExhaustion(t *testing.T) {
 			t.Cleanup(affinity.Stop)
 			manager := NewManager(nil, affinity, nil)
 			manager.SetRetryConfig(2, 0, 0)
-			var failure error
+			var failure, afterOutput error
 			var calls []string
+			clock := newFakeContinuityClock(time.Now())
+			manager.SetContinuityClockForTest(clock)
 			run := func(auth *Auth) ([]byte, error) {
 				calls = append(calls, auth.ID)
 				if auth.ID == a && failure != nil {
-					return nil, failure
+					err := failure
+					failure = nil
+					return nil, err
 				}
 				return []byte(auth.ID), nil
 			}
@@ -1262,8 +1266,11 @@ func TestManagerQuotaOnlyAffinitySwitchesOnConfirmedExhaustion(t *testing.T) {
 					if errRun != nil {
 						return nil, errRun
 					}
-					chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+					chunks := make(chan cliproxyexecutor.StreamChunk, 2)
 					chunks <- cliproxyexecutor.StreamChunk{Payload: payload}
+					if afterOutput != nil {
+						chunks <- cliproxyexecutor.StreamChunk{Err: afterOutput}
+					}
 					close(chunks)
 					return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 				},
@@ -1327,10 +1334,36 @@ func TestManagerQuotaOnlyAffinitySwitchesOnConfirmedExhaustion(t *testing.T) {
 				if got := calls[start:]; len(got) != 1 || got[0] != a {
 					t.Fatalf("temporary failure attempts = %v, want [%s]", got, a)
 				}
-				expireSessionAffinityPriorityModelCooldown(t, manager, a, model)
-				failure = nil
+				if errFailure.HTTPStatus == 429 {
+					expect("session-1", a)
+					clock.Advance(time.Minute)
+				} else {
+					expireSessionAffinityPriorityModelCooldown(t, manager, a, model)
+				}
 				expect(session, a)
 			}
+			manager.SetRetryConfig(2, time.Minute, 0)
+			delay := 15 * time.Second
+			limit := issue7017HintError{msg: "at capacity", hint: &delay}
+			failure = limit
+			before := clock.Now()
+			start := len(calls)
+			expect(session, a)
+			if elapsed := clock.Now().Sub(before); elapsed != delay || len(calls) != start+2 || calls[start] != a {
+				t.Fatalf("session retry waited %v, attempts %v; want Retry-After then same account", elapsed, calls[start:])
+			}
+			if stream {
+				afterOutput = limit
+				start = len(calls)
+				if _, err := execute(session); statusCodeFromError(err) != 429 || len(calls) != start+1 {
+					t.Fatalf("mid-stream failure replayed or lost: %v, calls %v", err, calls[start:])
+				}
+				afterOutput = nil
+				manager.SetRetryConfig(2, 0, 0)
+				expect("session-1", a)
+				clock.Advance(delay)
+			}
+			manager.SetRetryConfig(2, 0, 0)
 			failure = &Error{HTTPStatus: 429, Message: `{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}`}
 			expect(session, b)
 			expireSessionAffinityPriorityModelCooldown(t, manager, a, model)

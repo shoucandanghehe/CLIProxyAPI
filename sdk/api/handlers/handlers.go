@@ -648,8 +648,7 @@ func (h *BaseAPIHandler) UpdateClients(cfg *config.SDKConfig) {
 	h.runtimeMu.Unlock()
 }
 
-// HasSchedulerContinuity reports whether the configured auth manager has an active
-// plugin scheduler supporting bounded Codex continuity.
+// HasSchedulerContinuity reports whether Codex waits need downstream keep-alives.
 func (h *BaseAPIHandler) HasSchedulerContinuity() bool {
 	if h == nil || h.AuthManager == nil {
 		return false

@@ -282,7 +282,8 @@ type Manager struct {
 	pluginScheduler     PluginScheduler
 	homePluginExecutors HomePluginExecutorResolver
 	// continuityClock overrides time.Now and timer waiting in unit tests.
-	continuityClock continuityClock
+	continuityClock       continuityClock
+	codexSessionCooldowns map[codexSessionKey]time.Time
 	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
 	// registry updates or credential replacement right before projection commit.
 	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
