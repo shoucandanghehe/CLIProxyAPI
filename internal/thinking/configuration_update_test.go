@@ -64,6 +64,15 @@ func TestStripConfigurationUpdatesExported(t *testing.T) {
 	}
 }
 
+func TestExtractConfigurationUpdateConfigOwnsEffort(t *testing.T) {
+	body := []byte(`{"input":[{"type":"configuration_update","reasoning":{"effort":"high"}}]}`)
+	got := extractConfigurationUpdateConfig(body)
+	copy(body[bytes.Index(body, []byte("high")):], "xxxx")
+	if got.Level != "high" {
+		t.Fatalf("saved effort changed with input: %q", got.Level)
+	}
+}
+
 func TestHasThinkingSuffix(t *testing.T) {
 	for _, tc := range []struct {
 		model string

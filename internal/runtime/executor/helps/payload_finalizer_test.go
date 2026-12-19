@@ -5,6 +5,7 @@ import (
 	"context"
 	"mime/multipart"
 	"net/http"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -28,6 +29,94 @@ func TestPayloadFinalizerDefaultsUseOriginalAndNormalizeBeforeRules(t *testing.T
 	out := FinalizePayload(WithPayloadFinalizer(context.Background(), finalize), body)
 	if ojson.GetBytes(out, "missing").String() != "user default" || ojson.GetBytes(out, "present").String() != "caller" || ojson.GetBytes(out, "late").Exists() || ojson.GetBytes(out, "tools.0.function.parameters.properties.count.type").String() != "number" {
 		t.Fatalf("unexpected final payload: %s", out)
+	}
+}
+
+func TestPayloadFinalizerWithoutPayloadRulesDoesNotCopyOriginal(t *testing.T) {
+	original := append([]byte(`{"input":"`), bytes.Repeat([]byte("x"), 8<<20)...)
+	original = append(original, []byte(`"}`)...)
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Config
+	}{
+		{name: "nil"},
+		{name: "empty", cfg: &config.Config{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var responseFormat string
+			opts := cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAIResponse,
+				OriginalRequest: original,
+				Metadata: map[string]any{
+					cliproxyexecutor.FinalizedResponseFormatCallbackMetadataKey: func(value string) { responseFormat = value },
+				},
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			finalize := NewPayloadFinalizer(tc.cfg, "codex", "model", "codex", "", original, cliproxyexecutor.Request{Model: "model", Payload: original}, opts)
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+			t.Logf("allocated %d bytes for a %d-byte original request", allocated, len(original))
+			if allocated >= uint64(len(original)/2) {
+				t.Fatalf("finalizer without payload rules allocated %d bytes for a %d-byte original request", allocated, len(original))
+			}
+			out := finalize([]byte(`{"response_format":"url","late":true}`))
+			if responseFormat != "url" || !ojson.GetBytes(out, "late").Exists() {
+				t.Fatalf("response format callback = %q, payload = %s", responseFormat, out)
+			}
+		})
+	}
+}
+
+func TestPayloadFinalizerDefaultsKeepOriginalSnapshot(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		name := "default"
+		if raw {
+			name = "default-raw"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{}
+			rule := config.PayloadRule{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"present": "default", "missing": "default"}}
+			if raw {
+				cfg.Payload.DefaultRaw = []config.PayloadRule{{Models: rule.Models, Params: map[string]any{"present": `"default"`, "missing": `"default"`}}}
+			} else {
+				cfg.Payload.Default = []config.PayloadRule{rule}
+			}
+			original := []byte(`{"present":"caller"}`)
+			finalize := NewPayloadFinalizer(cfg, "codex", "model", "codex", "", original, cliproxyexecutor.Request{Model: "model"}, cliproxyexecutor.Options{})
+			copy(original, []byte(`{"changed":"caller"}`))
+			for range 2 {
+				out := finalize([]byte(`{"present":"built-in","missing":"built-in"}`))
+				if ojson.GetBytesNoCopy(out, "present").String() != "built-in" || ojson.GetBytesNoCopy(out, "missing").String() != "default" {
+					t.Fatalf("defaults did not use the original snapshot: %s", out)
+				}
+			}
+		})
+	}
+}
+
+// Override and filter rules still need the original request to distinguish
+// caller-declared image tools from automatically injected tools.
+func TestPayloadFinalizerOverrideRulesKeepOriginalForCodexImageRetraction(t *testing.T) {
+	cfg := &config.Config{Payload: config.PayloadConfig{
+		Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "gpt-6-astra"}}, Params: map[string]any{"reasoning.effort": "high", "response_format": "b64_json"}}},
+		Filter:   []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: "gpt-6-astra"}}, Params: []string{"late"}}},
+	}}
+	var responseFormat string
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Metadata: map[string]any{
+			cliproxyexecutor.FinalizedResponseFormatCallbackMetadataKey: func(value string) { responseFormat = value },
+		},
+	}
+	original := []byte(`{"model":"gpt-6-astra","input":"hello"}`)
+	finalize := NewPayloadFinalizer(cfg, "codex", "gpt-6-astra", "codex", "", original, cliproxyexecutor.Request{Model: "gpt-6-astra"}, opts)
+	out := finalize([]byte(`{"model":"gpt-6-astra","input":"hello","late":true,"response_format":"url","tools":[{"type":"image_generation","output_format":"png"}]}`))
+	if ojson.GetBytes(out, "tools").Exists() || ojson.GetBytes(out, "reasoning.effort").String() != "high" || ojson.GetBytes(out, "late").Exists() {
+		t.Fatalf("override rules did not retract the auto-injected image_generation tool: %s", out)
+	}
+	if responseFormat != "b64_json" {
+		t.Fatalf("response format callback = %q, want b64_json", responseFormat)
 	}
 }
 

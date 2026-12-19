@@ -78,7 +78,7 @@ func thinkingConfigFromUpdateEffort(effort string) ThinkingConfig {
 	case "auto":
 		return ThinkingConfig{Mode: ModeAuto, Budget: -1}
 	default:
-		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(effort)}
+		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.Clone(effort))}
 	}
 }
 
