@@ -114,7 +114,7 @@ func (s sessionWaitStarted) OnContinuityWaitEnd()   {}
 
 func TestCodexSessionLimitCancelAndBudget(t *testing.T) {
 	hint := 15 * time.Second
-	manager, executor := issue7017Setup(t, 2, 20*time.Second, issue7017HintError{msg: issue7017TurnBody(), hint: &hint}, "session-limit")
+	manager, executor := issue7017Setup(t, 2, 20*time.Second, nil, "session-limit")
 	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, RebindOn: SessionAffinityRebindOnQuotaOnly})
 	t.Cleanup(selector.Stop)
 	manager.SetSelector(selector)
@@ -122,6 +122,10 @@ func TestCodexSessionLimitCancelAndBudget(t *testing.T) {
 		_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-6.1-sol"}, cliproxyexecutor.Options{Headers: http.Header{"Session-Id": {session}}})
 		return err
 	}
+	if err := execute(t.Context(), "other"); err != nil {
+		t.Fatal(err)
+	}
+	executor.err = issue7017HintError{msg: issue7017TurnBody(), hint: &hint}
 	started := make(sessionWaitStarted)
 	ctx, cancel := context.WithCancel(cliproxyexecutor.WithContinuityWaitObserver(t.Context(), started))
 	defer cancel()
@@ -147,17 +151,73 @@ func TestCodexSessionLimitCancelAndBudget(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancelled wait stayed open")
 	}
-	if calls := executor.callIDs(); len(calls) != 2 {
+	if calls := executor.callIDs(); len(calls) != 3 {
 		t.Fatalf("unexpected replay after cancellation: %v", calls)
 	}
 
 	clock := newFakeContinuityClock(time.Now())
 	manager.SetContinuityClockForTest(clock)
+	manager.SetRetryConfig(2, time.Second, 0)
+	before := clock.Now()
+	if err := execute(t.Context(), "new"); statusCodeFromError(err) != 429 || SafeResponseHeaders(err).Get("Retry-After") == "" || len(executor.callIDs()) != 3 || clock.Now().Sub(before) != time.Second {
+		t.Fatalf("new session bypassed admission or lost Retry-After: %v, calls=%v", err, executor.callIDs())
+	}
+	manager.SetRetryConfig(2, 20*time.Second, 0)
+	clock.Advance(hint)
 	executor.err = issue7017HintError{msg: issue7017TurnBody(), hint: &hint}
 	start := clock.Now()
 	err := execute(t.Context(), "repeated")
-	if statusCodeFromError(err) != 429 || clock.Now().Sub(start) != hint || len(executor.callIDs()) != 4 {
+	if statusCodeFromError(err) != 429 || clock.Now().Sub(start) != hint || len(executor.callIDs()) != 5 {
 		t.Fatalf("expected two attempts within cumulative wait budget, got %v after %v, calls %v", err, clock.Now().Sub(start), executor.callIDs())
+	}
+	start = clock.Now()
+	err = execute(t.Context(), "fresh")
+	if statusCodeFromError(err) != 429 || clock.Now().Sub(start) != hint || len(executor.callIDs()) != 6 {
+		t.Fatalf("admission and upstream retries must share the budget: %v after %v, calls %v", err, clock.Now().Sub(start), executor.callIDs())
+	}
+}
+
+func TestCodexAdmissionWaitsForFirstReopenedAccount(t *testing.T) {
+	manager, executor := issue7017Setup(t, 0, 0, nil, "admission-a", "admission-b")
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, RebindOn: SessionAffinityRebindOnQuotaOnly})
+	t.Cleanup(selector.Stop)
+	manager.SetSelector(selector)
+	clock := newFakeContinuityClock(time.Now())
+	manager.SetContinuityClockForTest(clock)
+	run := func(session, model string, limit time.Duration) string {
+		t.Helper()
+		executor.err = nil
+		if limit > 0 {
+			executor.err = issue7017HintError{msg: issue7017TurnBody(), hint: &limit}
+		}
+		n := len(executor.callIDs())
+		_, err := manager.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Headers: http.Header{"Session-Id": {session}}})
+		calls := executor.callIDs()
+		if len(calls) != n+1 || (limit > 0 && statusCodeFromError(err) != 429) || (limit == 0 && err != nil) {
+			t.Fatalf("%s: attempts %v, err=%v", session, calls[n:], err)
+		}
+		return calls[n]
+	}
+	const model = "gpt-6.1-sol"
+	a := run("one", model, 0)
+	b := run("two", model, 0)
+	if a == b || run("three", model, 0) != a {
+		t.Fatal("expected two sessions on the same account and one on the other")
+	}
+	run("one", model, 25*time.Second)
+	run("three", model, 5*time.Second)
+	run("two", model, 15*time.Second)
+	run("another-model", "gpt-6-astra", 0)
+	manager.SetRetryConfig(0, 30*time.Second, 0)
+	start := clock.Now()
+	if got := run("fresh", model, 0); got != b || clock.Now().Sub(start) != 15*time.Second {
+		t.Fatalf("picked %s after %v, want %s after 15s", got, clock.Now().Sub(start), b)
+	}
+	if got := run("three", model, 0); got != a {
+		t.Fatalf("expired sibling moved to %s", got)
+	}
+	if got := run("another-new", model, 0); got != b {
+		t.Fatalf("sibling success prematurely reopened %s", got)
 	}
 }
 

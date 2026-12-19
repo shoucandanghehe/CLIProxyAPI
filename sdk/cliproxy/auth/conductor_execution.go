@@ -518,6 +518,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var terminalRoundRejectedByScheduler bool
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	continuitySession := ensureContinuitySession(ctx, &opts)
+	if continuitySessionFromContext(ctx) == nil && slices.Contains(normalized, "codex") {
+		ctx = context.WithValue(ctx, continuitySessionContextKey{}, continuitySession)
+	}
 	if continuitySession.terminated {
 		termErr := continuitySession.terminalErr
 		if termErr == nil {
@@ -816,6 +819,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	homeRetryLimit := -1
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	continuitySession := ensureContinuitySession(ctx, &opts)
+	if continuitySessionFromContext(ctx) == nil && slices.Contains(normalized, "codex") {
+		ctx = context.WithValue(ctx, continuitySessionContextKey{}, continuitySession)
+	}
 	if continuitySession.terminated {
 		termErr := continuitySession.terminalErr
 		if termErr == nil {
@@ -1916,6 +1922,17 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		providers = filtered
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	var wait codexSessionRetry
+	for {
+		blocked, ok := errPick.(*codexAdmissionWait)
+		if !ok {
+			break
+		}
+		if err := wait.waitUntil(ctx, m, blocked.until); err != nil {
+			return nil, nil, "", err
+		}
+		auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	}
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}

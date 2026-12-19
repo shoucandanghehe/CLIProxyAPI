@@ -1507,6 +1507,7 @@ func sessionAffinityResultModel(res Result) string {
 }
 
 type sessionAffinityAuthState struct {
+	admitAfter     time.Time
 	transient      bool
 	quotaExhausted bool
 }
@@ -2057,12 +2058,16 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			entry.Debugf("session-affinity: keepalive has no session ID, refusing unbound routing | provider=%s model=%s", provider, model)
 			return nil, unboundKeepaliveError()
 		}
-		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
+		available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
+		ready, err := newSessionCandidates(ctx, available)
+		if err != nil {
+			return nil, err
+		}
 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
-		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+		return s.pickWithAffinityReservation(ctx, provider, model, opts, highestPriorityAuths(ready), nil, &reservation)
 	}
 
 	// A single availability pass serves both lookups: the bound credential is validated against
@@ -2513,7 +2518,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		if parentAuthID, parentXA := s.cache.latestSessionAuthWithState(fallbackID, providers, callerScope); parentAuthID != "" {
 			for _, auth := range available {
-				if auth.ID == parentAuthID {
+				if auth.ID == parentAuthID && sessionAffinityAuthStatesFromContext(ctx)[auth.ID].admitAfter.IsZero() {
 					crossAccount := mergeReleasedCrossAccount(auth, parentXA)
 					if crossAccount && opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
@@ -2557,6 +2562,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if fallbackHit {
 			for _, auth := range available {
 				if auth.ID == cachedAuthID {
+					if (isSubagent || isFork) && !sessionAffinityAuthStatesFromContext(ctx)[auth.ID].admitAfter.IsZero() {
+						continue
+					}
 					if !isSubagent || s.subagentAffinity {
 						crossAccount := mergeReleasedCrossAccount(auth, fallbackXA)
 						if crossAccount && opts.Metadata != nil {
@@ -2891,6 +2899,14 @@ func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
 		if errCtx := ctx.Err(); errCtx != nil {
 			return nil, false, nil, errCtx
 		}
+	}
+	ready, err := newSessionCandidates(ctx, available)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if len(ready) != len(available) {
+		available = ready
+		fallbackAuths = highestPriorityAuths(ready)
 	}
 	advised, calledAdvisor, reportOutcome, errAdvise := s.adviseBindingCandidate(ctx, opts, available)
 	if errAdvise != nil {
@@ -3427,6 +3443,9 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		matchedCrossAccount = match.CrossAccount
 		for _, auth := range available {
 			if auth == nil || auth.ID != match.AuthID {
+				continue
+			}
+			if match.IsFork && !sessionAffinityAuthStatesFromContext(ctx)[auth.ID].admitAfter.IsZero() {
 				continue
 			}
 			if match.SessionID != "" {

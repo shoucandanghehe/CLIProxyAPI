@@ -1265,6 +1265,10 @@ func (m *Manager) sessionAffinityAuthStates(ctx context.Context, selector Select
 		affinityCandidates = positiveWeightAuths(affinityCandidates)
 	}
 	cfg := m.runtimeConfigSnapshot()
+	var deadlines map[codexSessionKey]time.Time
+	if affinity.quotaOnlyFailover && !isCountTokensOperationMetadata(opts.Metadata) {
+		deadlines = m.codexAdmissionDeadlines()
+	}
 	var states map[string]sessionAffinityAuthState
 	for _, candidate := range affinityCandidates {
 		if candidate == nil || candidate.ID == "" {
@@ -1275,7 +1279,10 @@ func (m *Manager) sessionAffinityAuthStates(ctx context.Context, selector Select
 			transient:      !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers),
 			quotaExhausted: affinity.quotaOnlyFailover && hasConfirmedQuotaCooldown(candidate, checkModel, now),
 		}
-		if state.transient || state.quotaExhausted {
+		if len(deadlines) != 0 {
+			state.admitAfter = deadlines[codexSessionKey{auth: candidate.ID, model: canonicalModelKey(checkModel)}]
+		}
+		if state.transient || state.quotaExhausted || !state.admitAfter.IsZero() {
 			if states == nil {
 				states = make(map[string]sessionAffinityAuthState, len(affinityCandidates))
 			}

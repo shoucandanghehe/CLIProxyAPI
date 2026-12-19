@@ -1336,6 +1336,9 @@ func TestManagerQuotaOnlyAffinitySwitchesOnConfirmedExhaustion(t *testing.T) {
 				}
 				if errFailure.HTTPStatus == 429 {
 					expect("session-1", a)
+					for i := range 3 {
+						expect(fmt.Sprintf("new-%d-%d", start, i), b)
+					}
 					clock.Advance(time.Minute)
 				} else {
 					expireSessionAffinityPriorityModelCooldown(t, manager, a, model)

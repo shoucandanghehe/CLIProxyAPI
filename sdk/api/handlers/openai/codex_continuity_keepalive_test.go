@@ -1343,8 +1343,9 @@ func (e *ordinary429CodexExecutor) ExecuteStream(ctx context.Context, auth *core
 
 func TestResponsesSessionLimitKeepAlive(t *testing.T) {
 	defer handlers.SetContinuityKeepAliveIntervalForTest(20 * time.Millisecond)()
-	for _, transport := range []string{"sse", "websocket"} {
-		t.Run(transport, func(t *testing.T) {
+	for _, scenario := range []string{"sse", "websocket", "admission/sse", "admission/websocket"} {
+		t.Run(scenario, func(t *testing.T) {
+			transport, admission := strings.CutPrefix(scenario, "admission/")
 			selector := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
 				Fallback: &coreauth.RoundRobinSelector{}, RebindOn: coreauth.SessionAffinityRebindOnQuotaOnly,
 			})
@@ -1366,6 +1367,16 @@ func TestResponsesSessionLimitKeepAlive(t *testing.T) {
 			server := httptest.NewServer(router)
 			defer server.Close()
 			headers := http.Header{"Session-Id": {"limited"}}
+			if admission {
+				// Leave the sole credential paused before a different session connects.
+				manager.SetRetryConfig(0, 0, 0)
+				_, err := manager.ExecuteStream(t.Context(), []string{"codex"}, coreexecutor.Request{Model: "gpt-5-codex"}, coreexecutor.Options{Headers: headers})
+				if err == nil || exec.calls.Load() != 1 {
+					t.Fatalf("expected first session to encounter a rate limit: %v", err)
+				}
+				manager.SetRetryConfig(0, 3*time.Second, 0)
+				headers = http.Header{"Session-Id": {"new-session"}}
+			}
 			if transport == "websocket" {
 				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", headers)
 				if err != nil {
