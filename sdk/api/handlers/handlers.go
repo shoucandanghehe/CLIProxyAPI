@@ -950,7 +950,7 @@ func appendAPIResponse(c *gin.Context, data []byte) {
 	}
 
 	// Capture timestamp on first API response
-	if _, exists := c.Get("API_RESPONSE_TIMESTAMP"); !exists {
+	if ts, _ := c.Get("API_RESPONSE_TIMESTAMP"); ts == nil {
 		c.Set("API_RESPONSE_TIMESTAMP", time.Now())
 	}
 

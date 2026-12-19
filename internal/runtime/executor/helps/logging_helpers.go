@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	apiAttemptsKey                       = "API_UPSTREAM_ATTEMPTS"
+	apiAttemptsKey                       = logging.APIUpstreamAttemptsContextKey
 	apiRequestKey                        = "API_REQUEST"
 	apiResponseKey                       = "API_RESPONSE"
 	apiWebsocketTimelineKey              = "API_WEBSOCKET_TIMELINE"
@@ -1122,7 +1122,7 @@ func markAPIResponseTimestamp(ginCtx *gin.Context) {
 	if ginCtx == nil {
 		return
 	}
-	if _, exists := ginCtx.Get("API_RESPONSE_TIMESTAMP"); exists {
+	if ts, _ := ginCtx.Get("API_RESPONSE_TIMESTAMP"); ts != nil {
 		return
 	}
 	ginCtx.Set("API_RESPONSE_TIMESTAMP", time.Now())

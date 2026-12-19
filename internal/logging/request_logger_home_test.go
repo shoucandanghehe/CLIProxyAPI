@@ -168,6 +168,9 @@ func TestFileRequestLogger_LogRequestWithSourcesWritesLocalLogAndCleansParts(t *
 		t.Fatalf("AppendPart response: %v", errAppend)
 	}
 	partPaths := timelineSource.Paths()
+	if len(partPaths) != 1 {
+		t.Fatalf("two timeline events used %d files, want one spool", len(partPaths))
+	}
 	for _, path := range partPaths {
 		if !strings.HasPrefix(path, logsDir+string(os.PathSeparator)) {
 			t.Fatalf("part path %s is not under logs dir %s", path, logsDir)

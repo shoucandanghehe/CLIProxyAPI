@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/gofrs/flock"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -15,6 +17,7 @@ import (
 type FileBodySource struct {
 	mu      sync.Mutex
 	dir     string
+	owner   *flock.Flock
 	paths   []string
 	cleaned bool
 }
@@ -33,7 +36,18 @@ func NewFileBodySourceInDir(baseDir string, prefix string) (*FileBodySource, err
 	if errCreate != nil {
 		return nil, errCreate
 	}
-	return &FileBodySource{dir: dir}, nil
+	// If the startup sweep claimed the directory between MkdirTemp and TryLock,
+	// do not reuse its marker after it releases the lock.
+	owner := flock.New(filepath.Join(dir, ".active"), flock.SetFlag(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	locked, err := owner.TryLock()
+	if err != nil || !locked {
+		_ = os.Remove(dir)
+		if err == nil {
+			err = fmt.Errorf("request log directory is being cleaned")
+		}
+		return nil, err
+	}
+	return &FileBodySource{dir: dir, owner: owner}, nil
 }
 
 func sanitizeTempPrefix(prefix string) string {
@@ -91,21 +105,16 @@ func (s *FileBodySource) AppendPart(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	file, errCreate := s.CreatePart("part")
-	if errCreate != nil {
-		return errCreate
-	}
-	writeErr := writeLogPart(file, data, false)
-	if errClose := file.Close(); errClose != nil {
-		if writeErr == nil {
-			writeErr = errClose
-		}
-	}
-	return writeErr
+	// One file per timeline, not one inode for each upstream frame.
+	return s.appendBytes(data, true)
 }
 
 // AppendBytes appends raw bytes to a single ordered part.
 func (s *FileBodySource) AppendBytes(data []byte) error {
+	return s.appendBytes(data, false)
+}
+
+func (s *FileBodySource) appendBytes(data []byte, framed bool) error {
 	if s == nil {
 		return fmt.Errorf("file body source is nil")
 	}
@@ -123,7 +132,8 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 
 	var file *os.File
 	var errOpen error
-	if len(s.paths) == 0 {
+	first := len(s.paths) == 0
+	if first {
 		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
 		if errOpen == nil {
 			s.paths = append(s.paths, file.Name())
@@ -135,7 +145,12 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 		return errOpen
 	}
 
-	_, writeErr := file.Write(data)
+	var writeErr error
+	if framed {
+		writeErr = writeLogPart(file, data, !first)
+	} else {
+		_, writeErr = file.Write(data)
+	}
 	if errClose := file.Close(); errClose != nil {
 		if writeErr == nil {
 			writeErr = errClose
@@ -303,25 +318,17 @@ func (s *FileBodySource) Cleanup() error {
 		s.mu.Unlock()
 		return nil
 	}
-	paths := make([]string, len(s.paths))
-	copy(paths, s.paths)
 	dir := s.dir
 	s.paths = nil
 	s.cleaned = true
 	s.mu.Unlock()
 
-	var firstErr error
-	for _, path := range paths {
-		if errRemove := os.Remove(path); errRemove != nil && !os.IsNotExist(errRemove) && firstErr == nil {
-			firstErr = errRemove
+	if s.owner != nil {
+		if err := s.owner.Close(); err != nil {
+			return err
 		}
 	}
-	if dir != "" {
-		if errRemove := os.RemoveAll(dir); errRemove != nil && firstErr == nil {
-			firstErr = errRemove
-		}
-	}
-	return firstErr
+	return os.RemoveAll(dir)
 }
 
 func cleanupFileBodySources(sources ...*FileBodySource) {

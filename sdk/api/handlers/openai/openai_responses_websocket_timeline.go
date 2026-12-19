@@ -71,6 +71,17 @@ func websocketTimelineSourceFromContext(c *gin.Context) *requestlogging.FileBody
 	return source
 }
 
+func (l *websocketTimelineLog) archiveTurn(c *gin.Context, started time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closeCurrentPart()
+	archive, _ := c.Get(requestlogging.WebsocketTurnLogContextKey)
+	if flush, ok := archive.(func(time.Time)); ok {
+		flush(started)
+		l.source = websocketTimelineSourceFromContext(c)
+	}
+}
+
 func (l *websocketTimelineLog) BeginRequest() {
 	if l == nil || !l.enabled || l.source == nil {
 		return
@@ -352,7 +363,7 @@ func markAPIResponseTimestamp(c *gin.Context) {
 	if c == nil {
 		return
 	}
-	if _, exists := c.Get("API_RESPONSE_TIMESTAMP"); exists {
+	if ts, _ := c.Get("API_RESPONSE_TIMESTAMP"); ts != nil {
 		return
 	}
 	c.Set("API_RESPONSE_TIMESTAMP", time.Now())

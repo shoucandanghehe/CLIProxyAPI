@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -74,6 +75,30 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		}
 		c.Writer = wrapper
 		attachRequestLogSources(c, logger, loggerEnabled && hasMatchedRoute)
+		if loggerEnabled && isResponsesWebsocketUpgrade(c.Request) && wrapper.extractWebsocketTimelineSource(c) != nil {
+			c.Set(logging.WebsocketTurnLogContextKey, func(started time.Time) {
+				// Keep the upgrade's writer alive. Each completed turn owns its own log sources.
+				turn := *wrapper
+				info := *requestInfo
+				info.Timestamp = started
+				turn.requestInfo = &info
+				snapshot := c.Copy()
+				for _, key := range []string{
+					logging.APIUpstreamAttemptsContextKey, logging.APIResponseCapturedContextKey,
+					logging.APIResponseSnapshotterContextKey, logging.APIRequestSourceContextKey,
+					logging.APIResponseSourceContextKey, logging.WebsocketTimelineSourceContextKey,
+					logging.APIWebsocketTimelineSourceContextKey, "API_REQUEST", "API_RESPONSE",
+					"API_WEBSOCKET_TIMELINE", "API_RESPONSE_TIMESTAMP",
+				} {
+					c.Set(key, nil)
+				}
+				c.Set("API_RESPONSE_ERROR", []*interfaces.ErrorMessage(nil))
+				attachRequestLogSources(c, logger, true)
+				if err := turn.Finalize(snapshot); err != nil {
+					log.WithError(err).Warn("failed to archive websocket turn")
+				}
+			})
+		}
 		deferredCapture := attachDeferredRequestBodyCapture(c.Request, logger, requestInfo, false, false)
 		if captureBody {
 			c.Set(authenticatedRequestBodyCapturerContextKey, func() {

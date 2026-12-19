@@ -1499,8 +1499,9 @@ observability:
     # When true, write application logs to rotating files instead of stdout
     logging-to-file: false
 
-    # Maximum total size (MB) of log files under the logs directory. When exceeded, the oldest log
-    # files are deleted until within the limit. Set to 0 to disable.
+    # Total log budget (MB), including in-flight request and response files. The cleaner
+    # evicts the oldest completed logs first. Active requests can temporarily exceed the
+    # budget. Set to 0 to disable size-based cleanup.
     logs-max-total-size-mb: 0
 
     # Maximum number of error log files retained when request logging is disabled.
@@ -1508,6 +1509,7 @@ observability:
     error-logs-max-files: 10
 
     # Record proxy request/response logs. Management requests are excluded.
+    # Responses WebSocket logs are archived per turn. Startup removes abandoned part directories.
     request-log: false
 
   usage:

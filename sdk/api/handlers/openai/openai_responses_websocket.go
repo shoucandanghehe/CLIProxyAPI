@@ -845,7 +845,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		pinnedAuthID = ""
 	}
 
+	var turnLogStart time.Time
 	for {
+		if !turnLogStart.IsZero() {
+			wsTimelineLog.archiveTurn(c, turnLogStart)
+			turnLogStart = time.Time{}
+		}
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
@@ -891,8 +896,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		// 	websocketPayloadEventType(payload),
 		// 	websocketPayloadPreview(payload),
 		// )
+		turnLogStart = time.Now()
 		wsTimelineLog.BeginRequest()
-		wsTimelineLog.Append("request", payload, time.Now())
+		wsTimelineLog.Append("request", payload, turnLogStart)
 
 		explicitRequestModelName := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()))
 		requestModelName := explicitRequestModelName

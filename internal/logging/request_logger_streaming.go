@@ -246,6 +246,7 @@ func (w *FileStreamingLogWriter) Close() error {
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
+	defer protectPublishingLog(logFile)()
 	writeErr := w.writeFinalLog(logFile)
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")

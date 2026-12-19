@@ -144,6 +144,13 @@ func TestResponsesWebsocketRequestLoggingLifecycle(t *testing.T) {
 				assertNoCapture()
 				assertNoCapture()
 			}
+			if fullLog {
+				// The second completed request proves the handler has moved past the first.
+				files, err := filepath.Glob(filepath.Join(logsDir, "*.log"))
+				if err != nil || len(files) < 2 {
+					t.Fatalf("expected prewarm and first turn archived on an open socket: %v, %v", files, err)
+				}
+			}
 			// A lifecycle callback can perform host HTTP work after its turn ended.
 			go record(context.WithoutCancel(callbackCtx), "late-plugin", []byte("callback-body"))
 			assertNoCapture()
@@ -176,12 +183,18 @@ func TestResponsesWebsocketRequestLoggingLifecycle(t *testing.T) {
 				}
 				var logged []byte
 				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), "request-log-parts-") {
+						t.Fatalf("leftover log parts: %s", entry.Name())
+					}
 					if !strings.HasSuffix(entry.Name(), ".log") {
 						continue
 					}
 					body, errRead := os.ReadFile(filepath.Join(logsDir, entry.Name()))
 					if errRead != nil {
 						t.Fatal(errRead)
+					}
+					if bytes.Count(body, []byte("https://example.invalid/executor")) > 1 {
+						t.Fatal("log contains upstream requests from more than one turn")
 					}
 					logged = append(logged, body...)
 				}

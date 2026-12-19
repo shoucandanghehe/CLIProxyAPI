@@ -150,6 +150,7 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
+	defer protectPublishingLog(logFile)()
 	writeErr := l.writeNonStreamingLogInput(logFile, input, requestBodyPath, responseToWrite, decompressErr)
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")

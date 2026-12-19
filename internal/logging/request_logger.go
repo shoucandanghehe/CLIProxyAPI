@@ -14,6 +14,8 @@ import (
 
 const (
 	WebsocketTimelineSourceContextKey    = "WEBSOCKET_TIMELINE_SOURCE"
+	WebsocketTurnLogContextKey           = "WEBSOCKET_TURN_LOG"
+	APIUpstreamAttemptsContextKey        = "API_UPSTREAM_ATTEMPTS"
 	APIRequestSourceContextKey           = "API_REQUEST_SOURCE"
 	DeferredAPIRequestContextKey         = "DEFERRED_API_REQUEST"
 	DeferredAPIResponseContextKey        = "DEFERRED_API_RESPONSE"
@@ -214,6 +216,7 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
 			logsDir = filepath.Join(configDir, logsDir)
 		}
 	}
+	cleanupAbandonedLogParts(logsDir)
 	return &FileRequestLogger{
 		enabled:           enabled,
 		logsDir:           logsDir,

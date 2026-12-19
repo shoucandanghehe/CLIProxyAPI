@@ -6,14 +6,72 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/regexp"
+	"github.com/gofrs/flock"
 	log "github.com/sirupsen/logrus"
 )
 
 const logDirCleanerInterval = time.Minute
 
 var logDirCleanerCancel context.CancelFunc
+
+// A final log is visible while its request and response spools are being merged.
+var publishingLogs sync.Map
+
+func protectPublishingLog(file *os.File) func() {
+	path, _ := filepath.Abs(file.Name())
+	publishingLogs.Store(path, struct{}{})
+	return func() { publishingLogs.Delete(path) }
+}
+
+var (
+	requestPartsDir = regexp.MustCompile(`^request-log-parts-(api-request|api-response|websocket-timeline|api-websocket-timeline|request-body)-[0-9]+$`)
+	requestPartFile = regexp.MustCompile(`^(part|request|body)-[0-9]+\.tmp$`)
+	requestBodyTemp = regexp.MustCompile(`^(request|response)-body-[0-9]+\.tmp$`)
+)
+
+// A process exit releases the lock even if the request never reached Finalize.
+// Older versions left the same part directories without a lock file.
+func cleanupAbandonedLogParts(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		log.WithError(err).Warn("logging: cannot scan request log parts")
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !requestPartsDir.MatchString(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		parts, err := os.ReadDir(path)
+		if err != nil {
+			continue
+		}
+		owned := true
+		for _, part := range parts {
+			if !part.Type().IsRegular() || (part.Name() != ".active" && !requestPartFile.MatchString(part.Name())) {
+				owned = false
+				break
+			}
+		}
+		if !owned {
+			continue
+		}
+		lock := flock.New(filepath.Join(path, ".active"))
+		if locked, err := lock.TryLock(); err != nil || !locked {
+			continue
+		}
+		if err := lock.Close(); err != nil {
+			log.WithError(err).Warn("logging: cannot close request log lock")
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			log.WithError(err).Warn("logging: cannot remove abandoned request log parts")
+		}
+	}
+}
 
 func configureLogDirCleanerLocked(logDir string, maxTotalSizeMB int, protectedPath string) {
 	stopLogDirCleanerLocked()
@@ -106,11 +164,22 @@ func enforceLogDirSizeLimit(logDir string, maxBytes int64, protectedPath string)
 		total int64
 	)
 	for _, entry := range entries {
+		name := entry.Name()
 		if entry.IsDir() {
+			if requestPartsDir.MatchString(name) {
+				parts, err := os.ReadDir(filepath.Join(dir, name))
+				if err != nil && !os.IsNotExist(err) {
+					log.WithError(err).Warn("logging: cannot measure request log parts")
+				}
+				for _, part := range parts {
+					if info, err := part.Info(); err == nil && info.Mode().IsRegular() && requestPartFile.MatchString(part.Name()) {
+						total += info.Size()
+					}
+				}
+			}
 			continue
 		}
-		name := entry.Name()
-		if !isLogFileName(name) {
+		if !isLogFileName(name) && !requestBodyTemp.MatchString(name) {
 			continue
 		}
 		info, errInfo := entry.Info()
@@ -120,13 +189,17 @@ func enforceLogDirSizeLimit(logDir string, maxBytes int64, protectedPath string)
 		if !info.Mode().IsRegular() {
 			continue
 		}
+		total += info.Size()
+		// In-flight bodies consume space but only completed logs can be evicted.
+		if info.Size() == 0 || !isLogFileName(name) {
+			continue
+		}
 		path := filepath.Join(dir, name)
 		files = append(files, logFile{
 			path:    path,
 			size:    info.Size(),
 			modTime: info.ModTime(),
 		})
-		total += info.Size()
 	}
 
 	if total <= maxBytes {
@@ -143,6 +216,10 @@ func enforceLogDirSizeLimit(logDir string, maxBytes int64, protectedPath string)
 			break
 		}
 		if protected != "" && filepath.Clean(file.path) == protected {
+			continue
+		}
+		absolute, _ := filepath.Abs(file.path)
+		if _, active := publishingLogs.Load(absolute); active {
 			continue
 		}
 		if errRemove := os.Remove(file.path); errRemove != nil {
